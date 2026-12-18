@@ -144,7 +144,7 @@ function M.refresh_decorations()
   vim.api.nvim_buf_clear_namespace(bufnr, NS, 0, -1)
 
   local cfg = config.get().comment
-  local sign_text = cfg.sign_text or "💬"
+  local sign_text = cfg.sign_text or ">>"
   local show_vt = cfg.virtual_text ~= false
 
   -- Group comments by review-buffer line for signs

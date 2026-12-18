@@ -29,7 +29,7 @@ local defaults = {
   comment = {
     float_width = 72,
     float_height = 8,
-    sign_text = "💬",
+    sign_text = ">>",
     virtual_text = true,
   },
   cache = {
