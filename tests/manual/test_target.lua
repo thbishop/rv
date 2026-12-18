@@ -46,6 +46,20 @@ do
   check("local branch path", type(t.local_path) == "string" and t.local_path ~= "")
 end
 
+-- local branch names with slashes (common remotes / topic branches)
+do
+  local t = target.parse("origin/main...HEAD")
+  check("slash base kind", t.kind == "local_branch", tostring(t.kind or t))
+  check("slash base fields", t.base == "origin/main" and t.head == "HEAD")
+  local t2 = target.parse("main...feat/login")
+  check("slash head kind", t2.kind == "local_branch")
+  check("slash head fields", t2.base == "main" and t2.head == "feat/login")
+  -- remote compare still wins over local when owner/repo:base...head
+  local c = target.parse("owner/repo:main...feat/login")
+  check("compare still remote", c.kind == "compare", tostring(c.kind))
+  check("compare head keeps slash", c.head == "feat/login")
+end
+
 -- commit sha
 do
   local t = target.parse("abc1234")

@@ -268,9 +268,10 @@ local function parse_string(s, path_hint)
     end
   end
 
-  -- local branch: base...head
-  base, head = spec:match("^([^/]+)%.%.%.([^/]+)$")
-  if base then
+  -- local branch: base...head (slashes OK: origin/main...feat/login).
+  -- Matched after owner/repo:base...head so remote compare keeps priority.
+  base, head = spec:match("^(.+)%.%.%.(.+)$")
+  if base and base ~= "" and head and head ~= "" then
     return make_local_branch(base, head, spec, path_hint)
   end
 
