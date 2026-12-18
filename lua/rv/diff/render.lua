@@ -106,8 +106,19 @@ end
 ---@param text string
 ---@param meta rv.LineMeta
 local function push(lines, meta_list, text, meta)
-  lines[#lines + 1] = text
-  meta_list[#meta_list + 1] = meta
+  -- nvim_buf_set_lines rejects any array item that contains "\n"
+  text = tostring(text or "")
+  local parts = vim.split(text, "\n", { plain = true })
+  if #parts == 0 then
+    parts = { "" }
+  end
+  for _, part in ipairs(parts) do
+    if part:sub(-1) == "\r" then
+      part = part:sub(1, -2)
+    end
+    lines[#lines + 1] = part
+    meta_list[#meta_list + 1] = meta
+  end
 end
 
 ---Render a DiffModel into a unified review buffer.

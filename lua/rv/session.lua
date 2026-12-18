@@ -23,11 +23,26 @@ function M.persist_enabled()
   return config.get().session_persist == true
 end
 
----Return whether nvim already has a useful listen address.
+---@param addrs string[]
+---@param sock string
 ---@return boolean
-local function already_listening()
-  local addrs = vim.fn.serverlist()
-  return type(addrs) == "table" and #addrs > 0
+local function list_contains(addrs, sock)
+  for _, addr in ipairs(addrs) do
+    if addr == sock then
+      return true
+    end
+  end
+  return false
+end
+
+---Remove a stale socket file if present (not currently in serverlist).
+---@param sock string
+local function unlink_stale_sock(sock)
+  local uv = vim.uv or vim.loop
+  local stat = uv and uv.fs_stat and uv.fs_stat(sock)
+  if stat then
+    pcall(vim.fn.delete, sock)
+  end
 end
 
 ---@param session_id string|nil
@@ -37,13 +52,24 @@ function M.ensure(session_id)
   if not id or id == "" then
     id = util.uuid_short()
   end
+  id = paths.sanitize_session_id(id)
 
   vim.env.RV_SESSION = id
   paths.runtime_root()
   local sock = paths.session_sock(id)
 
-  if not already_listening() then
-    pcall(vim.fn.serverstart, sock)
+  local addrs = vim.fn.serverlist()
+  if type(addrs) ~= "table" then
+    addrs = {}
+  end
+
+  -- Headless nvim often already has a default server; still bind the rv sock.
+  if not list_contains(addrs, sock) then
+    unlink_stale_sock(sock)
+    local ok, result = pcall(vim.fn.serverstart, sock)
+    if ok and type(result) == "string" and result ~= "" then
+      sock = result
+    end
   end
 
   current = { id = id, sock = sock }

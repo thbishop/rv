@@ -65,12 +65,22 @@ function M.apply(bufnr, opts)
 
   map(bufnr, "n", "]h", function()
     call("rv.ui.nav", "next_hunk", bufnr)
-    call("rv.review", "sync_preview")
+    -- Only sync preview if already open — do not open on every hunk nav (perf).
+    local ok, review = pcall(require, "rv.review")
+    if ok and type(review.preview_is_open) == "function" and review.preview_is_open() then
+      call("rv.review", "sync_preview")
+    end
   end, "rv: next hunk")
   map(bufnr, "n", "[h", function()
     call("rv.ui.nav", "prev_hunk", bufnr)
-    call("rv.review", "sync_preview")
+    local ok, review = pcall(require, "rv.review")
+    if ok and type(review.preview_is_open) == "function" and review.preview_is_open() then
+      call("rv.review", "sync_preview")
+    end
   end, "rv: prev hunk")
+  map(bufnr, "n", "gp", function()
+    call("rv.review", "sync_preview")
+  end, "rv: sync preview")
   map(bufnr, "n", "]f", function()
     call("rv.ui.nav", "next_file", bufnr)
   end, "rv: next file")
@@ -100,16 +110,21 @@ function M.apply(bufnr, opts)
 
   map(bufnr, "n", "c", function()
     local ok, comment = pcall(require, "rv.comment")
-    if ok and type(comment.add_visual) == "function" then
-      comment.add_visual()
+    if not ok then
+      return
     end
-  end, "rv: add comment")
+    if type(comment.add_cursor_line) == "function" then
+      comment.add_cursor_line()
+    elseif type(comment.add_visual) == "function" then
+      comment.add_visual({ force_cursor = true })
+    end
+  end, "rv: add comment on cursor line")
   map(bufnr, "v", "c", function()
     local ok, comment = pcall(require, "rv.comment")
     if ok and type(comment.add_visual) == "function" then
       comment.add_visual()
     end
-  end, "rv: add comment")
+  end, "rv: add comment on visual selection")
 
   map(bufnr, "n", "gy", function()
     local ok, comment = pcall(require, "rv.comment")

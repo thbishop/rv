@@ -12,14 +12,30 @@ vim.api.nvim_create_user_command("Rv", function(opts)
   local args = opts.fargs
   local sub = args[1]
   if not sub then
-    vim.notify("[rv] usage: :Rv open|add|remove|refresh|mode|comments|targets …", vim.log.levels.INFO)
+    vim.notify(
+      "[rv] usage: :Rv open|add [--cwd path] … | remove|refresh|mode|comments|targets",
+      vim.log.levels.INFO
+    )
     return
   end
-  if sub == "open" then
-    local targets = { unpack(args, 2) }
-    rv.open({ targets = targets })
-  elseif sub == "add" then
-    rv.add({ unpack(args, 2) })
+  if sub == "open" or sub == "add" then
+    local cwd
+    local targets = {}
+    local i = 2
+    while i <= #args do
+      if (args[i] == "--cwd" or args[i] == "--local-path") and args[i + 1] then
+        cwd = args[i + 1]
+        i = i + 2
+      else
+        targets[#targets + 1] = args[i]
+        i = i + 1
+      end
+    end
+    if sub == "open" then
+      rv.open({ targets = targets, cwd = cwd })
+    else
+      rv.add({ targets = targets, cwd = cwd })
+    end
   elseif sub == "remove" then
     rv.remove({ unpack(args, 2) })
   elseif sub == "refresh" then

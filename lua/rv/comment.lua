@@ -221,8 +221,14 @@ function M.add(opts)
   return comment
 end
 
+---@param opts {force_cursor?: boolean}|nil
 ---@return integer, integer visual line1, line2 (1-indexed, ordered)
-local function visual_range()
+local function visual_range(opts)
+  opts = opts or {}
+  if opts.force_cursor then
+    local cur = vim.fn.line(".")
+    return cur, cur
+  end
   local mode = vim.fn.mode()
   if mode == "v" or mode == "V" or mode == "\22" then
     local a = vim.fn.getpos("v")[2]
@@ -232,27 +238,21 @@ local function visual_range()
     end
     return a, b
   end
-  -- Last visual selection marks (set by prior visual select / :'<,'> range)
-  local a = vim.fn.line("'<")
-  local b = vim.fn.line("'>")
-  if a > 0 and b > 0 then
-    if a > b then
-      a, b = b, a
-    end
-    return a, b
-  end
+  -- Ignore stale '< / '> marks outside visual mode — use cursor line only.
   local cur = vim.fn.line(".")
   return cur, cur
 end
 
 ---Open float under selection; on save store comment and refresh decorations.
-function M.add_visual()
+---@param opts {force_cursor?: boolean}|nil
+function M.add_visual(opts)
+  opts = opts or {}
   local bufnr = vim.api.nvim_get_current_buf()
   if not review_bufnr then
     M.set_review_buf(bufnr)
   end
 
-  local line1, line2 = visual_range()
+  local line1, line2 = visual_range(opts)
   -- Leave visual mode if active
   if vim.fn.mode():find("[vV\22]") then
     vim.cmd("normal! \27") -- ESC
@@ -274,6 +274,17 @@ function M.add_visual()
       util.notify("comment saved (" .. comment.id .. ")")
     end,
   })
+end
+
+---Normal-mode add: always the cursor line (never stale visual marks).
+function M.add_cursor_line()
+  return M.add_visual({ force_cursor = true })
+end
+
+---Restore comments from the active session (call before first persist on open).
+function M.load_from_session()
+  store.load_from_session()
+  M.refresh_decorations()
 end
 
 ---@return rv.Comment[]

@@ -229,50 +229,83 @@ function M.normalize_files(files)
       local lines = {}
       for _, raw in ipairs(h.lines or {}) do
         local typ, text
+        local numbered = false
         if type(raw) == "table" then
           typ = raw.type or raw.kind or " "
           text = raw.text or raw.line or ""
-          if raw.old_line then
-            old_line = raw.old_line
-          end
-          if raw.new_line then
-            new_line = raw.new_line
+          -- Preserve pre-numbered entries; do not +1 again.
+          if raw.old_line ~= nil or raw.new_line ~= nil then
+            lines[#lines + 1] = {
+              type = typ,
+              text = text,
+              old_line = raw.old_line,
+              new_line = raw.new_line,
+            }
+            if typ == " " then
+              if raw.old_line ~= nil then
+                old_line = raw.old_line + 1
+              end
+              if raw.new_line ~= nil then
+                new_line = raw.new_line + 1
+              end
+            elseif typ == "-" and raw.old_line ~= nil then
+              old_line = raw.old_line + 1
+            elseif typ == "+" and raw.new_line ~= nil then
+              new_line = raw.new_line + 1
+            end
+            numbered = true
           end
         else
           local s = tostring(raw)
           typ = s:sub(1, 1)
-          if typ ~= "+" and typ ~= "-" and typ ~= " " then
+          if typ == "\\" then
+            -- "\ No newline at end of file" — not a numbered hunk line
+            lines[#lines + 1] = { type = "\\", text = s:sub(2) }
+            numbered = true
+          elseif typ ~= "+" and typ ~= "-" and typ ~= " " then
             typ = " "
             text = s
           else
             text = s:sub(2)
           end
         end
-        local entry = { type = typ, text = text }
-        if typ == " " then
-          old_line = old_line + 1
-          new_line = new_line + 1
-          entry.old_line = old_line
-          entry.new_line = new_line
-        elseif typ == "-" then
-          old_line = old_line + 1
-          entry.old_line = old_line
-        elseif typ == "+" then
-          new_line = new_line + 1
-          entry.new_line = new_line
+
+        if not numbered then
+          if typ == "\\" then
+            lines[#lines + 1] = { type = "\\", text = text }
+          else
+            -- Assign current line numbers, then advance (first line of
+            -- @@ -1,3 +1,4 @@ gets 1, not 2).
+            local entry = { type = typ, text = text }
+            if typ == " " then
+              entry.old_line = old_line
+              entry.new_line = new_line
+              old_line = old_line + 1
+              new_line = new_line + 1
+            elseif typ == "-" then
+              entry.old_line = old_line
+              old_line = old_line + 1
+            elseif typ == "+" then
+              entry.new_line = new_line
+              new_line = new_line + 1
+            end
+            lines[#lines + 1] = entry
+          end
         end
-        lines[#lines + 1] = entry
+      end
+      local header = h.header
+      if not header or header == "" then
+        header = string.format(
+          "@@ -%d,%d +%d,%d @@",
+          h.old_start or 0,
+          h.old_count or 0,
+          h.new_start or 0,
+          h.new_count or 0
+        )
       end
       hunks[#hunks + 1] = {
         id = h.id,
-        header = h.header
-          or string.format(
-            "@@ -%d,%d +%d,%d @@",
-            h.old_start or 0,
-            h.old_count or 0,
-            h.new_start or 0,
-            h.new_count or 0
-          ),
+        header = header,
         old_start = h.old_start or 0,
         old_count = h.old_count or 0,
         new_start = h.new_start or 0,

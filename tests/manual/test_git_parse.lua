@@ -1,6 +1,7 @@
 -- nvim --headless -u NONE -c "set rtp+=." -l tests/manual/test_git_parse.lua
 
 local git = require("rv.git")
+local model = require("rv.diff.model")
 
 local failures = 0
 
@@ -74,7 +75,7 @@ assert_eq(rename.hunks[1].old_start, 1, "rename old_start")
 assert_eq(rename.hunks[1].old_count, 3, "rename old_count")
 assert_eq(rename.hunks[1].new_start, 1, "rename new_start")
 assert_eq(rename.hunks[1].new_count, 4, "rename new_count")
-assert_eq(rename.hunks[1].header, "header note", "rename hunk header")
+assert_eq(rename.hunks[1].header, "@@ -1,3 +1,4 @@ header note", "rename hunk header full")
 assert_eq(#rename.hunks[1].lines, 5, "rename hunk lines (ctx/-/+/ctx/+)")
 
 local deleted = files[2]
@@ -106,6 +107,55 @@ assert_eq(mod.hunks[1].old_count, 1, "mod old_count default 1")
 assert_eq(mod.hunks[1].new_start, 10, "mod new_start")
 assert_eq(mod.hunks[1].new_count, 1, "mod new_count default 1")
 assert_eq(#mod.hunks[1].lines, 2, "mod hunk lines")
+assert_eq(mod.hunks[1].header, "@@ -10 +10 @@ function foo()", "mod full hunk header")
+
+-- Deleted Lua comment "-- foo" becomes hunk body line "--- foo"; must not
+-- clobber file --- path headers.
+local comment_diff = [[
+diff --git a/x.lua b/x.lua
+index 1111111..2222222 100644
+--- a/x.lua
++++ b/x.lua
+@@ -1,2 +1,1 @@
+ local a = 1
+--- foo
+]]
+
+local comment_files = git.parse_unified_diff(comment_diff)
+assert_eq(#comment_files, 1, "comment-diff one file")
+assert_eq(comment_files[1].old_path, "x.lua", "comment-diff old_path unchanged")
+assert_eq(comment_files[1].new_path, "x.lua", "comment-diff new_path unchanged")
+assert_eq(#comment_files[1].hunks, 1, "comment-diff one hunk")
+assert_eq(#comment_files[1].hunks[1].lines, 2, "comment-diff hunk has context + deleted comment")
+assert_eq(comment_files[1].hunks[1].lines[2], "--- foo", "deleted comment stays in hunk.lines")
+
+-- Line numbering via normalize_files: first line of @@ -10,2 +10,3 @@ is 10.
+local numbered = model.normalize_files({
+  {
+    new_path = "n.lua",
+    old_path = "n.lua",
+    hunks = {
+      {
+        old_start = 10,
+        old_count = 2,
+        new_start = 10,
+        new_count = 3,
+        header = "@@ -10,2 +10,3 @@",
+        lines = {
+          " keep",
+          "-gone",
+          "+one",
+          "+two",
+        },
+      },
+    },
+  },
+})
+assert_eq(numbered[1].hunks[1].lines[1].new_line, 10, "first context new_line is 10")
+assert_eq(numbered[1].hunks[1].lines[1].old_line, 10, "first context old_line is 10")
+assert_eq(numbered[1].hunks[1].lines[2].old_line, 11, "deleted old_line is 11")
+assert_eq(numbered[1].hunks[1].lines[3].new_line, 11, "first add new_line is 11")
+assert_eq(numbered[1].hunks[1].lines[4].new_line, 12, "second add new_line is 12")
 
 if failures > 0 then
   io.stderr:write(string.format("%d assertion(s) failed\n", failures))
@@ -114,3 +164,4 @@ else
   print("all assertions passed")
   vim.cmd("qa!")
 end
+

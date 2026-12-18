@@ -74,6 +74,25 @@ do
   check("bad input errors", not ok)
 end
 
+-- GH_HOST (Enterprise) for shorthand owner/repo#N
+do
+  local prev = vim.env.GH_HOST
+  vim.env.GH_HOST = "ghe.example.com"
+  local t = target.parse("acme/widgets#9")
+  check("GH_HOST shorthand host", t.host == "ghe.example.com", t.host)
+  check("GH_HOST shorthand id", t.id == "pr:ghe.example.com/acme/widgets#9", t.id)
+  local c = target.parse("acme/widgets:main...topic")
+  check("GH_HOST compare host", c.host == "ghe.example.com", c.host)
+  -- URL host still wins over GH_HOST
+  local u = target.parse("https://github.com/owner/repo/pull/1")
+  check("URL host overrides GH_HOST", u.host == "github.com", u.host)
+  -- scheme/path normalized
+  vim.env.GH_HOST = "https://ghe.example.com/api/v3"
+  local n = require("rv.util").gh_host()
+  check("GH_HOST normalized", n == "ghe.example.com", n)
+  vim.env.GH_HOST = prev
+end
+
 if failed > 0 then
   print(string.format("%d FAIL", failed))
   vim.cmd("cquit 1")

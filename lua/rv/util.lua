@@ -35,9 +35,26 @@ function M.ensure_dir(path)
   vim.fn.mkdir(path, "p")
 end
 
+---Normalized GitHub host from `GH_HOST` (Enterprise), else `github.com`.
+---Strips scheme and path so values like `https://ghe.example/api/v3` work.
+---@return string
+function M.gh_host()
+  local h = vim.env.GH_HOST
+  if not h or h == "" then
+    return "github.com"
+  end
+  h = M.trim(h)
+  h = h:gsub("^https?://", "")
+  h = h:gsub("/.*$", "")
+  if h == "" then
+    return "github.com"
+  end
+  return h
+end
+
 ---Run a command synchronously. Returns stdout, stderr, code.
 ---@param cmd string[]
----@param opts {cwd?: string, stdin?: string, timeout?: number}|nil
+---@param opts {cwd?: string, stdin?: string, timeout?: number, env?: table<string, string>}|nil
 ---@return string, string, number
 function M.system(cmd, opts)
   opts = opts or {}
@@ -46,18 +63,20 @@ function M.system(cmd, opts)
     stdin = opts.stdin,
     text = true,
     timeout = opts.timeout,
+    env = opts.env,
   }):wait()
   return result.stdout or "", result.stderr or "", result.code or -1
 end
 
 ---Run a command asynchronously.
 ---@param cmd string[]
----@param opts {cwd?: string, stdin?: string, on_exit: fun(stdout: string, stderr: string, code: number)}
+---@param opts {cwd?: string, stdin?: string, env?: table<string, string>, on_exit: fun(stdout: string, stderr: string, code: number)}
 function M.system_async(cmd, opts)
   vim.system(cmd, {
     cwd = opts.cwd,
     stdin = opts.stdin,
     text = true,
+    env = opts.env,
   }, function(result)
     vim.schedule(function()
       opts.on_exit(result.stdout or "", result.stderr or "", result.code or -1)
@@ -126,8 +145,29 @@ function M.json_decode(s)
   return value
 end
 
+---@param bytes string
+---@return string
+local function bytes_to_hex(bytes)
+  local t = {}
+  for i = 1, #bytes do
+    t[i] = string.format("%02x", bytes:byte(i))
+  end
+  return table.concat(t)
+end
+
+---Short random id (~12–16 hex chars). Prefer OS entropy via vim.uv.random.
 ---@return string
 function M.uuid_short()
+  local uv = vim.uv or vim.loop
+  if uv and type(uv.random) == "function" then
+    local ok, bytes = pcall(uv.random, 8)
+    if ok and type(bytes) == "string" and #bytes >= 6 then
+      return bytes_to_hex(bytes:sub(1, 8))
+    end
+  end
+  -- LuaJIT math.random is unseeded by default (identical across processes).
+  local seed = (uv and uv.hrtime and uv.hrtime()) or os.time()
+  math.randomseed(seed + vim.fn.getpid())
   return string.format("%08x", math.random(0, 0xffffffff))
     .. string.format("%04x", math.random(0, 0xffff))
 end

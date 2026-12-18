@@ -11,6 +11,8 @@ local comment = require("rv.comment")
 ---@field targets string[]|rv.TargetSpec[]|nil
 ---@field session string|nil
 ---@field mode "unified"|"tree"|nil
+---@field cwd string|nil agent/worktree path for local targets (unpushed commits)
+---@field local_path string|nil alias for cwd
 
 local setup_done = false
 
@@ -23,6 +25,18 @@ function M.setup(opts)
   end
 end
 
+---@param opts rv.OpenOpts
+---@return string|nil
+local function opts_local_path(opts)
+  if type(opts.local_path) == "string" and opts.local_path ~= "" then
+    return opts.local_path
+  end
+  if type(opts.cwd) == "string" and opts.cwd ~= "" then
+    return opts.cwd
+  end
+  return nil
+end
+
 ---Open or replace the current review session with targets.
 ---@param opts rv.OpenOpts|string[]|nil
 function M.open(opts)
@@ -32,7 +46,8 @@ function M.open(opts)
   end
   opts = opts or {}
   local sess = session.ensure(opts.session)
-  local targets = target.parse_many(opts.targets or {})
+  local local_path = opts_local_path(opts)
+  local targets = target.parse_many(opts.targets or {}, { local_path = local_path })
   review.open({
     session = sess,
     targets = targets,
@@ -42,13 +57,18 @@ function M.open(opts)
 end
 
 ---Add targets to the active session.
----@param specs string[]|rv.TargetSpec[]|string
+---Accepts a list of specs, a single string, or opts like open (`cwd` / `local_path` + `targets`).
+---@param specs string[]|rv.TargetSpec[]|string|rv.OpenOpts
 function M.add(specs)
   M.setup()
+  local local_path
   if type(specs) == "string" then
     specs = { specs }
+  elseif type(specs) == "table" and (specs.targets ~= nil or specs.cwd ~= nil or specs.local_path ~= nil) and specs[1] == nil then
+    local_path = opts_local_path(specs)
+    specs = specs.targets or {}
   end
-  local targets = target.parse_many(specs)
+  local targets = target.parse_many(specs, { local_path = local_path })
   review.add(targets)
 end
 

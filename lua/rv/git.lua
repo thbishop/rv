@@ -17,8 +17,8 @@ local M = {}
 ---@field status string
 ---@field hunks rv.Hunk[]
 
----Ensure bare clone exists; returns cache path.
----@param repo {host: string, owner: string, repo: string, force?: boolean}
+---Ensure session-private bare clone exists; returns session cache path.
+---@param repo {host: string, owner: string, repo: string, force?: boolean, session_id?: string, url?: string}
 ---@return string
 function M.ensure_repo(repo)
   local path, err = cache.ensure(repo)
@@ -137,7 +137,16 @@ function M.diff(repo_path, base, head, opts)
   opts = opts or {}
   local three = opts.three_dot ~= false
   local range = three and (base .. "..." .. head) or nil
-  local cmd = { "git", "diff", "--no-color" }
+  local cmd = {
+    "git",
+    "-c",
+    "core.quotePath=false",
+    "diff",
+    "--no-color",
+    "--no-ext-diff",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+  }
   if three then
     cmd[#cmd + 1] = range
   else
@@ -206,9 +215,19 @@ end
 ---@param cwd string
 ---@param base string
 ---@param head string
+---@param opts {three_dot?: boolean, fetch_missing?: boolean}|nil
 ---@return string
-function M.local_diff(cwd, base, head)
-  return M.diff(cwd, base, head, { cwd = cwd, three_dot = true })
+function M.local_diff(cwd, base, head, opts)
+  opts = opts or {}
+  local three_dot = opts.three_dot
+  if three_dot == nil then
+    three_dot = true
+  end
+  return M.diff(cwd, base, head, {
+    cwd = cwd,
+    three_dot = three_dot,
+    fetch_missing = opts.fetch_missing,
+  })
 end
 
 ---@param path string|nil
@@ -264,19 +283,37 @@ function M.parse_unified_diff(diff_text)
         hunks = {},
       }
       hunk = nil
-    elseif cur and line:match("^new file mode") then
+    elseif cur and line:sub(1, 2) == "@@" then
+      -- New hunk (also resets so later ---/+++ headers are file-level again).
+      local o_s, o_c, n_s, n_c = line:match("^@@ %-(%d+),?(%d*) %+(%d+),?(%d*) @@")
+      if o_s then
+        hunk = {
+          old_start = tonumber(o_s),
+          old_count = tonumber(o_c ~= "" and o_c or "1"),
+          new_start = tonumber(n_s),
+          new_count = tonumber(n_c ~= "" and n_c or "1"),
+          header = line,
+          lines = {},
+        }
+        cur.hunks[#cur.hunks + 1] = hunk
+      end
+    elseif hunk and (line:sub(1, 1) == " " or line:sub(1, 1) == "+" or line:sub(1, 1) == "-" or line:sub(1, 1) == "\\") then
+      -- Prefer hunk body when inside a hunk: a deleted Lua comment "-- foo"
+      -- becomes "--- foo" and must not be treated as a --- path header.
+      hunk.lines[#hunk.lines + 1] = line
+    elseif cur and hunk == nil and line:match("^new file mode") then
       cur.status = "A"
       cur.old_path = nil
-    elseif cur and line:match("^deleted file mode") then
+    elseif cur and hunk == nil and line:match("^deleted file mode") then
       cur.status = "D"
       cur.new_path = nil
-    elseif cur and line:match("^rename from ") then
+    elseif cur and hunk == nil and line:match("^rename from ") then
       cur.status = "R"
       cur.old_path = line:match("^rename from (.+)$")
-    elseif cur and line:match("^rename to ") then
+    elseif cur and hunk == nil and line:match("^rename to ") then
       cur.status = "R"
       cur.new_path = line:match("^rename to (.+)$")
-    elseif cur and line:match("^%-%-%- ") then
+    elseif cur and hunk == nil and line:match("^%-%-%- ") then
       local p = line:match("^%-%-%- (.+)$")
       if p == "/dev/null" then
         cur.old_path = nil
@@ -286,7 +323,7 @@ function M.parse_unified_diff(diff_text)
       else
         cur.old_path = strip_ab_prefix(p) or cur.old_path
       end
-    elseif cur and line:match("^%+%+%+ ") then
+    elseif cur and hunk == nil and line:match("^%+%+%+ ") then
       local p = line:match("^%+%+%+ (.+)$")
       if p == "/dev/null" then
         cur.new_path = nil
@@ -296,22 +333,6 @@ function M.parse_unified_diff(diff_text)
       else
         cur.new_path = strip_ab_prefix(p) or cur.new_path
       end
-    elseif cur and line:sub(1, 2) == "@@" then
-      local o_s, o_c, n_s, n_c, header =
-        line:match("^@@ %-(%d+),?(%d*) %+(%d+),?(%d*) @@(.*)$")
-      if o_s then
-        hunk = {
-          old_start = tonumber(o_s),
-          old_count = tonumber(o_c ~= "" and o_c or "1"),
-          new_start = tonumber(n_s),
-          new_count = tonumber(n_c ~= "" and n_c or "1"),
-          header = util.trim(header or ""),
-          lines = {},
-        }
-        cur.hunks[#cur.hunks + 1] = hunk
-      end
-    elseif hunk and (line:sub(1, 1) == " " or line:sub(1, 1) == "+" or line:sub(1, 1) == "-" or line == "\\ No newline at end of file") then
-      hunk.lines[#hunk.lines + 1] = line
     end
   end
 

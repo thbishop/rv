@@ -17,6 +17,8 @@ Neovim multi-target code review plugin. Open GitHub PRs, remote compares, and lo
 - **gh** (GitHub CLI) for PR / remote targets
 - **git**
 
+Set `GH_HOST` for GitHub Enterprise (same as `gh`). Shorthand targets like `owner/repo#123` and bare clones use that host; full PR URLs still take the host from the URL. `gh pr` calls use `--repo HOST/OWNER/REPO`; `gh api` uses `--hostname`.
+
 ## Install
 
 ### lazy.nvim (local path)
@@ -43,6 +45,7 @@ Neovim multi-target code review plugin. Open GitHub PRs, remote compares, and lo
 ```vim
 :Rv open owner/repo#123
 :Rv add main...feature
+:Rv open --cwd /path/to/worktree main...HEAD
 :Rv comments yank
 :Rv refresh
 :Rv mode tree
@@ -75,6 +78,19 @@ nvim --listen "$SOCK"
 ```
 
 Inside Neovim, `require("rv").open(...)` calls `session.ensure()`, which sets `RV_SESSION` and starts a listen server on `$XDG_RUNTIME_DIR/rv/<id>.sock` when none exists yet.
+
+### Local / unpushed reviews (agents)
+
+Local targets (`main...HEAD`, commit SHAs, `base..head`) always read the **on-disk git worktree**, never the remote COW/cache. Agents often have commits that are not pushed — pass the worktree explicitly so nvim’s `getcwd()` does not matter:
+
+```lua
+require("rv").open({
+  cwd = "/path/to/agent/worktree", -- or local_path =
+  targets = { "main...HEAD", "HEAD~1..HEAD" },
+})
+```
+
+`cwd` / `local_path` binds every local target to `git_root(cwd)`. Table specs may still set a per-target `local_path`. Without `cwd`, parse uses nvim’s current directory and fails if that is not the repo.
 
 ## Keymaps
 

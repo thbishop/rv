@@ -35,6 +35,13 @@ local function ensure_tree_buf()
   return buf
 end
 
+---Strip CR/LF so nvim_buf_set_lines never sees embedded newlines.
+---@param s string
+---@return string
+local function clean_line(s)
+  return (tostring(s):gsub("[\r\n]", " "))
+end
+
 ---@param model rv.DiffModel
 ---@return string[], {line: number, target_id: string, path: string|nil, kind: string}[]
 local function build_tree_lines(model)
@@ -43,7 +50,7 @@ local function build_tree_lines(model)
   for _, td in ipairs(model.targets or {}) do
     local t = td.target or {}
     local tid = t.id or "?"
-    local label = t.label or tid
+    local label = clean_line(t.label or tid)
     local status = td.status or ""
     local suffix = ""
     if status == "loading" then
@@ -67,7 +74,7 @@ local function build_tree_lines(model)
       else
         mark = "  "
       end
-      lines[#lines + 1] = mark .. file.path
+      lines[#lines + 1] = mark .. clean_line(file.path or "")
       entries[#entries + 1] = {
         line = #lines,
         target_id = tid,
@@ -179,7 +186,9 @@ function M.open_layout(model, detail_bufnr)
   vim.cmd("topleft 28vsplit")
   local tree_win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(tree_win, tree_buf)
-  vim.wo[tree_win].winfixwidth = 20
+  -- winfixwidth is boolean; width via nvim_win_set_width (winwidth is global)
+  vim.wo[tree_win].winfixwidth = true
+  pcall(vim.api.nvim_win_set_width, tree_win, 28)
   vim.wo[tree_win].number = false
   vim.wo[tree_win].relativenumber = false
   vim.wo[tree_win].signcolumn = "no"

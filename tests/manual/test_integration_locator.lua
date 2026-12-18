@@ -173,6 +173,78 @@ assert_true(cpr.repo == "octocat/Hello-World", "PR comment repo")
 
 comment.clear()
 
+-- Multi-file selection: locator stops at first file boundary.
+do
+  local multi = model_mod.build({
+    {
+      target = {
+        id = "local:multi",
+        kind = "local_branch",
+        label = "multi",
+        raw = "multi",
+        base = "main",
+        head = "feature",
+      },
+      status = "ready",
+      repo_path = "/tmp/fake",
+      base = "main",
+      head = "feature",
+      files = {
+        {
+          path = "a.lua",
+          status = "modified",
+          hunks = {
+            {
+              id = "ha",
+              header = "@@ -1 +1 @@",
+              old_start = 1,
+              old_count = 1,
+              new_start = 1,
+              new_count = 1,
+              lines = {
+                { type = "+", text = "aaa", new_line = 1 },
+              },
+            },
+          },
+        },
+        {
+          path = "b.lua",
+          status = "modified",
+          hunks = {
+            {
+              id = "hb",
+              header = "@@ -1 +1 @@",
+              old_start = 1,
+              old_count = 1,
+              new_start = 1,
+              new_count = 1,
+              lines = {
+                { type = "+", text = "bbb", new_line = 1 },
+              },
+            },
+          },
+        },
+      },
+    },
+  })
+  assert_true(pcall(review.open_model, multi, { mode = "unified" }), "open multi-file model")
+  local mbuf = review.get_state().main_bufnr
+  local line_a, line_b
+  for lnum, meta in pairs(render.get_all_meta(mbuf)) do
+    if meta.kind == "line" and meta.file == "a.lua" and meta.new_line then
+      line_a = lnum
+    elseif meta.kind == "line" and meta.file == "b.lua" and meta.new_line then
+      line_b = lnum
+    end
+  end
+  assert_true(line_a ~= nil and line_b ~= nil and line_a < line_b, "found a.lua then b.lua lines")
+  local loc = comment.get_locator()(mbuf, line_a, line_b)
+  assert_true(loc.file == "a.lua", "multi-file locator stays on first file")
+  assert_true(loc.code:find("bbb", 1, true) == nil, "multi-file locator excludes second file code")
+end
+
+comment.clear()
+
 if failures > 0 then
   io.stderr:write(string.format("%d assertion(s) failed\n", failures))
   vim.cmd("cquit 1")
@@ -180,3 +252,4 @@ else
   print("all assertions passed")
   vim.cmd("qa!")
 end
+

@@ -33,6 +33,37 @@ local state = {
   loading = false,
 }
 
+---Generation token for async loads. Bumped on open/refresh so stale finishes no-op.
+local load_gen = 0
+
+---@return number
+local function bump_load_gen()
+  load_gen = load_gen + 1
+  return load_gen
+end
+
+---@param target_id string|nil
+---@return boolean
+local function target_in_state(target_id)
+  if not target_id then
+    return false
+  end
+  for _, existing in ipairs(state.targets) do
+    if existing.id == target_id then
+      return true
+    end
+  end
+  return false
+end
+
+---Load comments from the current session before any persist (avoids wipe on reopen).
+local function load_comments_from_session()
+  local okc, comment = pcall(require, "rv.comment")
+  if okc and type(comment.load_from_session) == "function" then
+    pcall(comment.load_from_session)
+  end
+end
+
 ---@return boolean
 local function win_valid(win)
   return type(win) == "number" and vim.api.nvim_win_is_valid(win)
@@ -74,6 +105,7 @@ local function strip_diff_prefix(text)
 end
 
 ---Map review-buffer lines → real file location via render metadata.
+---Stops at the first file/target boundary so multi-file selections stay scoped.
 ---@param bufnr number
 ---@param line1 number
 ---@param line2 number
@@ -88,6 +120,14 @@ local function comment_locator(bufnr, line1, line2)
     local meta = render.get_meta(bufnr, lnum)
     local raw = (vim.api.nvim_buf_get_lines(bufnr, lnum - 1, lnum, false)[1]) or ""
     if meta then
+      if not file and not target_id then
+        file = meta.file
+        target_id = meta.target_id
+      elseif (meta.file and file and meta.file ~= file)
+        or (meta.target_id and target_id and meta.target_id ~= target_id)
+      then
+        break
+      end
       file = file or meta.file
       target_id = target_id or meta.target_id
     end
@@ -223,13 +263,30 @@ local function close_preview()
 end
 
 ---Render current model into the main buffer (and tree if needed).
-local function re_render()
+---@param opts {restore_cursor?: boolean}|nil
+local function re_render(opts)
+  opts = opts or {}
+  local cursor, cursor_win
+  if opts.restore_cursor then
+    local win = vim.api.nvim_get_current_win()
+    if buf_valid(state.main_bufnr) and vim.api.nvim_win_get_buf(win) == state.main_bufnr then
+      cursor = vim.api.nvim_win_get_cursor(win)
+      cursor_win = win
+    end
+  end
+
   local buf = ensure_main_buf()
   render.render(buf, state.model, { title = "rv review" })
   wire_comments(buf)
   if state.mode == "tree" then
     local tbuf = tree.render(state.model)
     keymaps.apply(tbuf, { is_tree = true })
+  end
+
+  if cursor and cursor_win and win_valid(cursor_win) then
+    local line_count = vim.api.nvim_buf_line_count(buf)
+    local row = math.min(cursor[1], math.max(1, line_count))
+    pcall(vim.api.nvim_win_set_cursor, cursor_win, { row, cursor[2] })
   end
 end
 
@@ -259,13 +316,51 @@ local function scratch_file_buf(content, name)
   return buf
 end
 
+---@param repo_path string
+---@param rev string
+---@return boolean
+local function rev_is_worktree_head(repo_path, rev)
+  local head_out, _, head_code = util.system({ "git", "rev-parse", "HEAD" }, { cwd = repo_path })
+  if head_code ~= 0 then
+    return false
+  end
+  local rev_out, _, rev_code = util.system({ "git", "rev-parse", rev }, { cwd = repo_path })
+  if rev_code ~= 0 then
+    return false
+  end
+  return util.trim(head_out) == util.trim(rev_out)
+end
+
+---@param repo_path string
+---@param path string
+---@return string|nil
+local function read_worktree_file(repo_path, path)
+  local full = util.join_path(repo_path, path)
+  if vim.fn.filereadable(full) ~= 1 then
+    return nil
+  end
+  local lines = vim.fn.readfile(full)
+  if type(lines) ~= "table" then
+    return nil
+  end
+  return table.concat(lines, "\n")
+end
+
 ---@param repo_path string|nil
 ---@param rev string|nil
 ---@param path string
+---@param opts {prefer_worktree?: boolean}|nil
 ---@return string|nil
-local function show_file(repo_path, rev, path)
+local function show_file(repo_path, rev, path, opts)
   if not repo_path or not rev then
     return nil
+  end
+  opts = opts or {}
+  if opts.prefer_worktree and rev_is_worktree_head(repo_path, rev) then
+    local disk = read_worktree_file(repo_path, path)
+    if disk ~= nil then
+      return disk
+    end
   end
   local ok, git = pcall(require, "rv.git")
   if not ok or type(git.show_file) ~= "function" then
@@ -300,7 +395,7 @@ function M.sync_preview()
   end
 
   local old_content = show_file(td.repo_path, td.base, old_path)
-  local new_content = show_file(td.repo_path, td.head, meta.file)
+  local new_content = show_file(td.repo_path, td.head, meta.file, { prefer_worktree = true })
   if not old_content and not new_content then
     return
   end
@@ -339,7 +434,8 @@ function M.sync_preview()
   vim.api.nvim_set_current_win(main_win)
 end
 
----Open file at cursor line in a vsplit (worktree-less rv:// buffer when possible).
+---Open file at cursor line in a vsplit.
+---Prefers the real worktree file when head is the worktree revision; else git show.
 function M.open_file_at_cursor()
   if not buf_valid(state.main_bufnr) then
     return
@@ -352,13 +448,23 @@ function M.open_file_at_cursor()
   local td = select(1, model_mod.find_target(state.model, meta.target_id))
   local rev = td and td.head or "HEAD"
   local repo_path = td and td.repo_path
+  local lnum = meta.new_line or meta.old_line or 1
+
+  if repo_path and rev and rev_is_worktree_head(repo_path, rev) then
+    local full = util.join_path(repo_path, meta.file)
+    if vim.fn.filereadable(full) == 1 then
+      vim.cmd("vsplit " .. vim.fn.fnameescape(full))
+      pcall(vim.api.nvim_win_set_cursor, 0, { math.max(1, lnum), 0 })
+      return
+    end
+  end
+
   local content = show_file(repo_path, rev, meta.file)
   local repo = (td and td.target and td.target.repo) or "repo"
   local name = string.format("rv://%s@%s/%s", repo, rev, meta.file)
   local buf = scratch_file_buf(content or ("-- unavailable: " .. meta.file), name)
   vim.cmd("vsplit")
   vim.api.nvim_win_set_buf(0, buf)
-  local lnum = meta.new_line or meta.old_line or 1
   pcall(vim.api.nvim_win_set_cursor, 0, { math.max(1, lnum), 0 })
 end
 
@@ -401,31 +507,66 @@ end
 
 ---@param td rv.TargetDiff
 ---@param t rv.Target
-local function finish_target(td, t)
+---@param gen number|nil load generation; nil skips gen check (tests)
+local function finish_target(td, t, gen)
+  if gen ~= nil and gen ~= load_gen then
+    return
+  end
+  local tid = t and t.id
+  if not target_in_state(tid) then
+    -- Never re-append a removed target.
+    return
+  end
   model_mod.upsert_target(state.model, td)
-  -- Keep state.targets in sync
-  local found = false
+  -- Keep state.targets entry updated (membership already confirmed).
   for i, existing in ipairs(state.targets) do
-    if existing.id == t.id then
+    if existing.id == tid then
       state.targets[i] = t
-      found = true
       break
     end
   end
-  if not found then
-    state.targets[#state.targets + 1] = t
-  end
   vim.schedule(function()
     if buf_valid(state.main_bufnr) then
-      re_render()
+      re_render({ restore_cursor = true })
     end
     persist()
   end)
 end
 
+---Normalize parsed/table diff output; always pcall so errors become fail().
+---@param git table
+---@param diff_text_or_files string|table|nil
+---@return rv.FileDiff[]|nil, string|nil err
+local function files_from_diff(git, diff_text_or_files)
+  if type(diff_text_or_files) == "string" then
+    if type(git.parse_unified_diff) ~= "function" then
+      return nil, "parse_unified_diff unavailable"
+    end
+    local okp, parsed = pcall(git.parse_unified_diff, diff_text_or_files)
+    if not okp then
+      return nil, tostring(parsed)
+    end
+    local okn, files = pcall(model_mod.normalize_files, parsed)
+    if not okn then
+      return nil, tostring(files)
+    end
+    return files
+  elseif type(diff_text_or_files) == "table" then
+    local okn, files = pcall(model_mod.normalize_files, diff_text_or_files)
+    if not okn then
+      return nil, tostring(files)
+    end
+    return files
+  end
+  return {}
+end
+
 ---Load a single target asynchronously (never blocks UI).
+---TODO: move heavy work to vim.system callbacks; currently sync-in-schedule but
+---guarded by load_gen + membership so stale finishes cannot corrupt state.
 ---@param t rv.Target
 local function load_target_async(t)
+  local gen = load_gen
   model_mod.upsert_target(state.model, {
     target = t,
     files = {},
@@ -439,158 +580,170 @@ local function load_target_async(t)
         files = {},
         status = "error",
         error = err,
-      }, t)
+      }, t, gen)
     end
 
-    local ok_git, git = pcall(require, "rv.git")
-    local ok_gh, github = pcall(require, "rv.github")
+    local ok_body, body_err = pcall(function()
+      local ok_git, git = pcall(require, "rv.git")
+      local ok_gh, github = pcall(require, "rv.github")
 
-    -- Local kinds: local_branch, commit, range
-    if t.kind == "local_branch" or t.kind == "commit" or t.kind == "range" then
-      local cwd = t.local_path or vim.fn.getcwd()
-      local base = t.base
-      local head = t.head
-      if t.kind == "commit" then
-        base = t.head .. "^"
-        head = t.head
-      end
-      if not ok_git then
-        return fail("rv.git not available")
-      end
-      local diff_fn = git.local_diff or git.diff
-      if type(diff_fn) ~= "function" then
-        return fail("rv.git.diff unavailable")
-      end
-      -- Prefer async when util can wrap; git APIs may be sync — run off the hot path via schedule
-      local okd, diff_text_or_files = pcall(diff_fn, cwd, base, head)
-      if not okd then
-        return fail(tostring(diff_text_or_files))
-      end
-      local files
-      if type(diff_text_or_files) == "string" then
-        if type(git.parse_unified_diff) == "function" then
-          local okp, parsed = pcall(git.parse_unified_diff, diff_text_or_files)
-          if not okp then
-            return fail(tostring(parsed))
-          end
-          files = model_mod.normalize_files(parsed)
+      -- Local kinds: local_branch, commit, range — always use on-disk worktree, never COW/cache.
+      if t.kind == "local_branch" or t.kind == "commit" or t.kind == "range" then
+        if not t.local_path or t.local_path == "" then
+          return fail(
+            "local review requires local_path (pass cwd or local_path to rv.open / rv.add)"
+          )
+        end
+        local target_mod = require("rv.target")
+        local ok_root, repo_path = pcall(target_mod.git_root, t.local_path)
+        if not ok_root then
+          return fail(tostring(repo_path))
+        end
+        t.local_path = repo_path
+
+        local base = t.base
+        local head = t.head
+        if t.kind == "commit" then
+          base = t.head .. "^"
+          head = t.head
+        end
+        if not ok_git then
+          return fail("rv.git not available")
+        end
+        if type(git.diff) ~= "function" and type(git.local_diff) ~= "function" then
+          return fail("rv.git.diff unavailable")
+        end
+
+        -- range: two-dot (base head); local_branch/commit: three-dot via local_diff.
+        local okd, diff_text_or_files
+        if t.kind == "range" then
+          okd, diff_text_or_files = pcall(git.diff, repo_path, base, head, {
+            cwd = repo_path,
+            three_dot = false,
+          })
         else
-          return fail("parse_unified_diff unavailable")
+          local diff_fn = git.local_diff or git.diff
+          okd, diff_text_or_files = pcall(diff_fn, repo_path, base, head)
         end
-      elseif type(diff_text_or_files) == "table" then
-        files = model_mod.normalize_files(diff_text_or_files)
-      else
-        files = {}
-      end
-      return finish_target({
-        target = t,
-        files = files,
-        status = "ready",
-        repo_path = cwd,
-        base = base,
-        head = head,
-      }, t)
-    end
-
-    -- Remote PR / compare
-    if t.kind == "pr" or t.kind == "compare" then
-      local resolved = t
-      if t.kind == "pr" and ok_gh and type(github.resolve_pr_target) == "function" then
-        local okr, res = pcall(github.resolve_pr_target, t)
-        if not okr then
-          return fail(tostring(res))
+        if not okd then
+          return fail(tostring(diff_text_or_files))
         end
-        resolved = res or t
+        local files, nerr = files_from_diff(git, diff_text_or_files)
+        if not files then
+          return fail(nerr)
+        end
+        return finish_target({
+          target = t,
+          files = files,
+          status = "ready",
+          repo_path = repo_path,
+          base = base,
+          head = head,
+        }, t, gen)
       end
 
-      local host = resolved.host or t.host or "github.com"
-      local owner = resolved.owner or t.owner
-      local repo = resolved.repo or t.repo
-      if not owner or not repo then
-        return fail("missing owner/repo")
-      end
-
-      local repo_path
-      if ok_git and type(git.ensure_repo) == "function" then
-        local oke, path_or_err = pcall(git.ensure_repo, { host = host, owner = owner, repo = repo })
-        if not oke then
-          return fail(tostring(path_or_err))
-        end
-        repo_path = path_or_err
-      else
-        local okc, cache = pcall(require, "rv.cache")
-        if okc and type(cache.ensure) == "function" then
-          local path, err = cache.ensure({ host = host, owner = owner, repo = repo })
-          if err then
-            return fail(err)
+      -- Remote PR / compare
+      if t.kind == "pr" or t.kind == "compare" then
+        local resolved = t
+        if t.kind == "pr" and ok_gh and type(github.resolve_pr_target) == "function" then
+          local okr, res = pcall(github.resolve_pr_target, t)
+          if not okr then
+            return fail(tostring(res))
           end
-          repo_path = path
+          resolved = res or t
+        end
+
+        local host = resolved.host or t.host or require("rv.util").gh_host()
+        local owner = resolved.owner or t.owner
+        local repo = resolved.repo or t.repo
+        if not owner or not repo then
+          return fail("missing owner/repo")
+        end
+
+        local session_id = state.session and state.session.id
+        local ensure_opts = {
+          host = host,
+          owner = owner,
+          repo = repo,
+          session_id = session_id,
+        }
+        local repo_path
+        if ok_git and type(git.ensure_repo) == "function" then
+          local oke, path_or_err = pcall(git.ensure_repo, ensure_opts)
+          if not oke then
+            return fail(tostring(path_or_err))
+          end
+          repo_path = path_or_err
         else
-          return fail("rv.git.ensure_repo / rv.cache unavailable")
-        end
-      end
-
-      local meta = resolved.meta or {}
-      -- Prefer OIDs from gh pr view when available (stable for shallow diffs).
-      local base = meta.baseRefOid or resolved.base or t.base
-      local head = meta.headRefOid or resolved.head or t.head
-
-      if t.kind == "pr" and ok_git and type(git.fetch_pr) == "function" and t.number then
-        pcall(git.fetch_pr, repo_path, t.number, {
-          base_ref = meta.baseRefName,
-          base_oid = meta.baseRefOid or base,
-          head_oid = meta.headRefOid or head,
-        })
-        -- Common PR ref convention if base/head still unknown
-        if not head then
-          head = string.format("refs/rv/pr/%d", t.number)
-        end
-        if not base then
-          base = meta.baseRefName or "HEAD"
-        end
-      elseif t.kind == "compare" and ok_git then
-        -- Ensure compare endpoints exist in the shallow cache.
-        if type(git.ensure_object) == "function" then
-          if base then
-            pcall(git.ensure_object, repo_path, base)
-          end
-          if head then
-            pcall(git.ensure_object, repo_path, head)
+          local okc, cache = pcall(require, "rv.cache")
+          if okc and type(cache.ensure) == "function" then
+            local path, err = cache.ensure(ensure_opts)
+            if err then
+              return fail(err)
+            end
+            repo_path = path
+          else
+            return fail("rv.git.ensure_repo / rv.cache unavailable")
           end
         end
+
+        local meta = resolved.meta or {}
+        -- Prefer OIDs from gh pr view when available (stable for shallow diffs).
+        local base = meta.baseRefOid or resolved.base or t.base
+        local head = meta.headRefOid or resolved.head or t.head
+
+        if t.kind == "pr" and ok_git and type(git.fetch_pr) == "function" and t.number then
+          pcall(git.fetch_pr, repo_path, t.number, {
+            base_ref = meta.baseRefName,
+            base_oid = meta.baseRefOid or base,
+            head_oid = meta.headRefOid or head,
+          })
+          -- Common PR ref convention if base/head still unknown
+          if not head then
+            head = string.format("refs/rv/pr/%d", t.number)
+          end
+          if not base then
+            base = meta.baseRefName or "HEAD"
+          end
+        elseif t.kind == "compare" and ok_git then
+          -- Ensure compare endpoints exist in the shallow cache.
+          if type(git.ensure_object) == "function" then
+            if base then
+              pcall(git.ensure_object, repo_path, base)
+            end
+            if head then
+              pcall(git.ensure_object, repo_path, head)
+            end
+          end
+        end
+
+        if not ok_git or type(git.diff) ~= "function" then
+          return fail("rv.git.diff unavailable")
+        end
+        local okd, diff_text_or_files = pcall(git.diff, repo_path, base, head, { fetch_missing = true })
+        if not okd then
+          return fail(tostring(diff_text_or_files))
+        end
+        local files, nerr = files_from_diff(git, diff_text_or_files)
+        if not files then
+          return fail(nerr)
+        end
+        return finish_target({
+          target = resolved,
+          files = files,
+          status = "ready",
+          repo_path = repo_path,
+          base = base,
+          head = head,
+        }, resolved, gen)
       end
 
-      if not ok_git or type(git.diff) ~= "function" then
-        return fail("rv.git.diff unavailable")
-      end
-      local okd, diff_text_or_files = pcall(git.diff, repo_path, base, head, { fetch_missing = true })
-      if not okd then
-        return fail(tostring(diff_text_or_files))
-      end
-      local files
-      if type(diff_text_or_files) == "string" then
-        if type(git.parse_unified_diff) ~= "function" then
-          return fail("parse_unified_diff unavailable")
-        end
-        local okp, parsed = pcall(git.parse_unified_diff, diff_text_or_files)
-        if not okp then
-          return fail(tostring(parsed))
-        end
-        files = model_mod.normalize_files(parsed)
-      else
-        files = model_mod.normalize_files(diff_text_or_files)
-      end
-      return finish_target({
-        target = resolved,
-        files = files,
-        status = "ready",
-        repo_path = repo_path,
-        base = base,
-        head = head,
-      }, resolved)
+      return fail("unsupported target kind: " .. tostring(t.kind))
+    end)
+
+    if not ok_body then
+      fail(tostring(body_err))
     end
-
-    return fail("unsupported target kind: " .. tostring(t.kind))
   end)
 end
 
@@ -630,10 +783,13 @@ end
 ---@param opts {session?: table, targets?: rv.Target[], mode?: string}
 function M.open(opts)
   opts = opts or {}
+  bump_load_gen()
   state.session = opts.session
   state.mode = opts.mode or config.get().mode or "unified"
   state.targets = opts.targets or {}
   state.model = model_mod.placeholders(state.targets)
+  -- Restore comments before first persist so reopen does not wipe session comments.
+  load_comments_from_session()
   open_ui()
   persist()
   load_all_async()
@@ -658,6 +814,7 @@ end
 
 ---@param targets rv.Target[]
 function M.add(targets)
+  local added = {}
   for _, t in ipairs(targets or {}) do
     local exists = false
     for _, e in ipairs(state.targets) do
@@ -668,16 +825,29 @@ function M.add(targets)
     end
     if not exists then
       state.targets[#state.targets + 1] = t
+      added[#added + 1] = t
+      -- Placeholder + load only the newly added target (do not reset ready ones).
       load_target_async(t)
     end
   end
   if not buf_valid(state.main_bufnr) then
-    state.model = model_mod.placeholders(state.targets)
+    -- Reopen UI without wiping existing ready model entries via placeholders().
+    for _, t in ipairs(state.targets) do
+      local td = select(1, model_mod.find_target(state.model, t.id))
+      if not td then
+        model_mod.upsert_target(state.model, {
+          target = t,
+          files = {},
+          status = "loading",
+        })
+      end
+    end
     open_ui()
   else
     re_render()
   end
   persist()
+  return added
 end
 
 ---@param ids string[]
@@ -736,6 +906,7 @@ function M.set_mode(mode)
 end
 
 function M.refresh()
+  bump_load_gen()
   state.model = model_mod.placeholders(state.targets)
   re_render()
   load_all_async()
@@ -749,6 +920,19 @@ end
 ---@return rv.ReviewState
 function M.get_state()
   return state
+end
+
+---True when side-by-side preview windows are open (used to gate hunk-nav sync).
+---@return boolean
+function M.preview_is_open()
+  return win_valid(state.preview_old) or win_valid(state.preview_new)
+end
+
+-- Test / internal helpers for load race simulation
+M._finish_target = finish_target
+M._bump_load_gen = bump_load_gen
+M._load_gen = function()
+  return load_gen
 end
 
 return M
