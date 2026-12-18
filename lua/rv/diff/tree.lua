@@ -142,7 +142,8 @@ function M.entry_at_cursor()
   return nil
 end
 
----Jump detail buffer to selected file/target.
+---Jump detail buffer to selected file/target (cursor only; does not open split).
+---Side-by-side split is opened via tree_select / `<CR>` in review keymaps.
 ---@param detail_bufnr number
 ---@param model rv.DiffModel
 function M.sync_detail(detail_bufnr, model)

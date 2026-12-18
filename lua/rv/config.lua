@@ -23,6 +23,7 @@ local M = {}
 ---@class rv.DiffConfig
 ---@field context_lines number
 ---@field expand_lines number
+---@field split boolean open Diffview-style old|new side-by-side for a selected file
 
 local defaults = {
   mode = "unified",
@@ -43,6 +44,7 @@ local defaults = {
   diff = {
     context_lines = 3,
     expand_lines = 10,
+    split = true,
   },
 }
 

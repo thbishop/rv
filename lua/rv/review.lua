@@ -5,6 +5,7 @@ local model_mod = require("rv.diff.model")
 local render = require("rv.diff.render")
 local expand = require("rv.diff.expand")
 local tree = require("rv.diff.tree")
+local split = require("rv.diff.split")
 local keymaps = require("rv.ui.keymaps")
 
 local M = {}
@@ -16,8 +17,6 @@ local M = {}
 ---@field session table|nil
 ---@field tabpage number|nil
 ---@field main_bufnr number|nil
----@field preview_old number|nil
----@field preview_new number|nil
 ---@field loading boolean
 
 ---@type rv.ReviewState
@@ -28,10 +27,12 @@ local state = {
   session = nil,
   tabpage = nil,
   main_bufnr = nil,
-  preview_old = nil,
-  preview_new = nil,
   loading = false,
 }
+
+---Last side-by-side location (main may be hidden while split is open).
+---@type {target_id: string, path: string, old_line: number, new_line: number}|nil
+local last_split = nil
 
 ---Generation token for async loads. Bumped on open/refresh so stale finishes no-op.
 local load_gen = 0
@@ -252,14 +253,50 @@ local function ensure_tab()
   state.tabpage = vim.api.nvim_get_current_tabpage()
 end
 
-local function close_preview()
-  for _, win in ipairs({ state.preview_old, state.preview_new }) do
-    if win_valid(win) then
-      pcall(vim.api.nvim_win_close, win, true)
+---@param opts {restore?: boolean}|nil
+local function close_preview(opts)
+  split.close(opts)
+end
+
+---@return number|nil
+local function find_main_win()
+  if not buf_valid(state.main_bufnr) then
+    return nil
+  end
+  local tab = state.tabpage
+  local wins = (tab and vim.api.nvim_tabpage_is_valid(tab)) and vim.api.nvim_tabpage_list_wins(tab)
+    or vim.api.nvim_tabpage_list_wins(0)
+  for _, win in ipairs(wins) do
+    if vim.api.nvim_win_get_buf(win) == state.main_bufnr then
+      return win
     end
   end
-  state.preview_old = nil
-  state.preview_new = nil
+  return nil
+end
+
+---@return number|nil
+local function tree_win_if_open()
+  if state.mode ~= "tree" then
+    return nil
+  end
+  local ts = tree.state()
+  if ts and ts.win_tree and win_valid(ts.win_tree) then
+    return ts.win_tree
+  end
+  return nil
+end
+
+---First hunk start lines for a file, or 1/1.
+---@param target_id string
+---@param path string
+---@return number old_line, number new_line
+local function first_hunk_lines(target_id, path)
+  local file = select(1, model_mod.find_file(state.model, target_id, path))
+  if file and file.hunks and file.hunks[1] then
+    local h = file.hunks[1]
+    return h.old_start or 1, h.new_start or 1
+  end
+  return 1, 1
 end
 
 ---Render current model into the main buffer (and tree if needed).
@@ -373,68 +410,156 @@ local function show_file(repo_path, rev, path, opts)
   return nil
 end
 
----Open old|new vertical split for the hunk under cursor.
-function M.sync_preview()
-  if not buf_valid(state.main_bufnr) then
-    return
-  end
-  local nav = require("rv.ui.nav")
-  local meta = nav.meta_at_cursor(state.main_bufnr)
-  if not meta or not meta.file or not meta.target_id then
-    return
-  end
-  local td = select(1, model_mod.find_target(state.model, meta.target_id))
-  if not td then
-    return
+---Build scratch old/new buffers and open Diffview-style split.
+---@param opts {
+---  target_id: string,
+---  path: string,
+---  old_path?: string,
+---  old_line?: number,
+---  new_line?: number,
+---}
+---@return boolean
+local function open_file_split(opts)
+  local cfg = config.get()
+  if cfg.diff and cfg.diff.split == false then
+    return false
   end
 
-  local old_path = meta.file
-  local file = select(1, model_mod.find_file(state.model, meta.target_id, meta.file))
+  local td = select(1, model_mod.find_target(state.model, opts.target_id))
+  if not td then
+    return false
+  end
+
+  local path = opts.path
+  local old_path = opts.old_path or path
+  local file = select(1, model_mod.find_file(state.model, opts.target_id, path))
   if file and file.old_path then
     old_path = file.old_path
   end
 
   local old_content = show_file(td.repo_path, td.base, old_path)
-  local new_content = show_file(td.repo_path, td.head, meta.file, { prefer_worktree = true })
+  local new_content = show_file(td.repo_path, td.head, path, { prefer_worktree = true })
   if not old_content and not new_content then
-    return
+    return false
   end
 
   local repo = (td.target and td.target.repo) or "repo"
-  local old_name = string.format("rv://%s@%s/%s", repo, td.base or "base", old_path)
-  local new_name = string.format("rv://%s@%s/%s", repo, td.head or "head", meta.file)
+  local base = td.base or "base"
+  local head = td.head or "head"
+  local old_name = string.format("rv://%s@%s/%s", repo, base, old_path)
+  local new_name = string.format("rv://%s@%s/%s", repo, head, path)
   local old_buf = scratch_file_buf(old_content or "", old_name)
   local new_buf = scratch_file_buf(new_content or "", new_name)
 
-  close_preview()
-
-  -- Open preview to the right of main review buffer
-  local main_win
-  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-    if vim.api.nvim_win_get_buf(win) == state.main_bufnr then
-      main_win = win
-      break
-    end
+  local main_win = find_main_win()
+  if not main_win and not tree_win_if_open() then
+    -- Split may already be open (main hidden); use current win as anchor.
+    main_win = vim.api.nvim_get_current_win()
   end
-  if not main_win then
-    return
-  end
-  vim.api.nvim_set_current_win(main_win)
-  vim.cmd("botright vsplit")
-  state.preview_old = vim.api.nvim_get_current_win()
-  vim.api.nvim_win_set_buf(state.preview_old, old_buf)
-  vim.cmd("belowright split")
-  state.preview_new = vim.api.nvim_get_current_win()
-  vim.api.nvim_win_set_buf(state.preview_new, new_buf)
 
-  local old_line = meta.old_line or 1
-  local new_line = meta.new_line or 1
-  pcall(vim.api.nvim_win_set_cursor, state.preview_old, { math.max(1, old_line), 0 })
-  pcall(vim.api.nvim_win_set_cursor, state.preview_new, { math.max(1, new_line), 0 })
-  vim.api.nvim_set_current_win(main_win)
+  split.open({
+    old_buf = old_buf,
+    new_buf = new_buf,
+    old_line = opts.old_line or 1,
+    new_line = opts.new_line or 1,
+    main_win = main_win,
+    tree_win = tree_win_if_open(),
+    restore_bufnr = state.main_bufnr,
+    old_label = string.format("OLD @ %s", base),
+    new_label = string.format("NEW @ %s", head),
+    on_buf = function(bufnr)
+      keymaps.apply_split(bufnr)
+    end,
+  })
+  return true
 end
 
----Open file at cursor line in a vsplit.
+---Open / sync Diffview-style old|new split for the hunk under cursor.
+function M.sync_preview()
+  return M.open_split_at_cursor()
+end
+
+---Always open/replace side-by-side split for the file under cursor.
+---@return boolean
+function M.open_split_at_cursor()
+  if not buf_valid(state.main_bufnr) then
+    return false
+  end
+  local cfg = config.get()
+  if cfg.diff and cfg.diff.split == false then
+    M.open_file_at_cursor()
+    return false
+  end
+
+  local lnum
+  local cur_buf = vim.api.nvim_get_current_buf()
+  if cur_buf == state.main_bufnr then
+    lnum = vim.api.nvim_win_get_cursor(0)[1]
+  else
+    local main_win = find_main_win()
+    if main_win then
+      lnum = vim.api.nvim_win_get_cursor(main_win)[1]
+    elseif last_split then
+      -- Main hidden under full-tab split: refresh last location.
+      return open_file_split(last_split)
+    else
+      return false
+    end
+  end
+
+  local meta = render.get_meta(state.main_bufnr, lnum)
+  if not meta or not meta.file or not meta.target_id then
+    return false
+  end
+
+  local old_line = meta.old_line
+  local new_line = meta.new_line
+  if not old_line and not new_line then
+    old_line, new_line = first_hunk_lines(meta.target_id, meta.file)
+  end
+
+  last_split = {
+    target_id = meta.target_id,
+    path = meta.file,
+    old_line = old_line or 1,
+    new_line = new_line or 1,
+  }
+  return open_file_split(last_split)
+end
+
+---Open split for a specific file (tree select / API).
+---@param target_id string
+---@param path string
+---@param opts {old_line?: number, new_line?: number}|nil
+---@return boolean
+function M.open_split_for_file(target_id, path, opts)
+  opts = opts or {}
+  local old_line, new_line = opts.old_line, opts.new_line
+  if not old_line and not new_line then
+    old_line, new_line = first_hunk_lines(target_id, path)
+  end
+  last_split = {
+    target_id = target_id,
+    path = path,
+    old_line = old_line or 1,
+    new_line = new_line or 1,
+  }
+  return open_file_split(last_split)
+end
+
+---Close side-by-side split and return to unified/tree detail.
+function M.close_split()
+  close_preview({ restore = true })
+  if state.mode == "tree" then
+    local ts = tree.state()
+    local main_win = find_main_win()
+    if ts and main_win then
+      ts.win_detail = main_win
+    end
+  end
+end
+
+---Open file at cursor line in a vsplit (legacy single-pane; used when diff.split=false).
 ---Prefers the real worktree file when head is the worktree revision; else git show.
 function M.open_file_at_cursor()
   if not buf_valid(state.main_bufnr) then
@@ -486,11 +611,18 @@ function M.tree_select()
   if state.mode ~= "tree" then
     return
   end
+  local entry = tree.entry_at_cursor()
+  if entry and entry.kind == "file" and entry.path and entry.target_id then
+    -- Jump unified detail to the file, then open side-by-side split.
+    tree.sync_detail(state.main_bufnr, state.model)
+    M.open_split_for_file(entry.target_id, entry.path)
+    return
+  end
   tree.sync_detail(state.main_bufnr, state.model)
 end
 
 function M.close()
-  close_preview()
+  close_preview({ restore = false })
   tree.close()
   if state.tabpage and vim.api.nvim_tabpage_is_valid(state.tabpage) then
     local cur = vim.api.nvim_get_current_tabpage()
@@ -896,7 +1028,7 @@ end
 local function open_ui()
   ensure_tab()
   local buf = ensure_main_buf()
-  close_preview()
+  close_preview({ restore = false })
   tree.close()
 
   if state.mode == "tree" then
@@ -1077,7 +1209,7 @@ end
 ---True when side-by-side preview windows are open (used to gate hunk-nav sync).
 ---@return boolean
 function M.preview_is_open()
-  return win_valid(state.preview_old) or win_valid(state.preview_new)
+  return split.is_open()
 end
 
 -- Test / internal helpers for load race simulation

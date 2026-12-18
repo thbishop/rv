@@ -33,6 +33,20 @@ local function map(bufnr, mode, lhs, rhs, desc)
   })
 end
 
+---@param mod string
+---@param fn string
+---@param ... any
+local function call(mod, fn, ...)
+  local ok, m = pcall(require, mod)
+  if not ok then
+    return
+  end
+  local f = m[fn]
+  if type(f) == "function" then
+    return f(...)
+  end
+end
+
 ---Apply buffer-local review keymaps when config.keymaps is enabled.
 ---@param bufnr number
 ---@param opts {is_tree?: boolean}|nil
@@ -42,21 +56,13 @@ function M.apply(bufnr, opts)
   end
   opts = opts or {}
 
-  local function call(mod, fn, ...)
-    local ok, m = pcall(require, mod)
-    if not ok then
-      return
-    end
-    local f = m[fn]
-    if type(f) == "function" then
-      return f(...)
-    end
-  end
-
   if opts.is_tree then
     map(bufnr, "n", "<CR>", function()
       call("rv.review", "tree_select")
-    end, "rv: open file from tree")
+    end, "rv: open side-by-side split for file")
+    map(bufnr, "n", "gf", function()
+      call("rv.review", "tree_select")
+    end, "rv: open side-by-side split for file")
     map(bufnr, "n", "T", function()
       call("rv.review", "toggle_mode")
     end, "rv: toggle tree/unified")
@@ -83,7 +89,7 @@ function M.apply(bufnr, opts)
   end, "rv: prev hunk")
   map(bufnr, "n", "gp", function()
     call("rv.review", "sync_preview")
-  end, "rv: sync preview")
+  end, "rv: sync side-by-side split")
   map(bufnr, "n", "]f", function()
     call("rv.ui.nav", "next_file", bufnr)
   end, "rv: next file")
@@ -105,11 +111,11 @@ function M.apply(bufnr, opts)
   end, "rv: expand context")
 
   map(bufnr, "n", "gf", function()
-    call("rv.review", "open_file_at_cursor")
-  end, "rv: open file")
+    call("rv.review", "open_split_at_cursor")
+  end, "rv: open side-by-side split")
   map(bufnr, "n", "<CR>", function()
-    call("rv.review", "open_file_at_cursor")
-  end, "rv: open file")
+    call("rv.review", "open_split_at_cursor")
+  end, "rv: open side-by-side split")
 
   map(bufnr, "n", "c", function()
     local ok, comment = pcall(require, "rv.comment")
@@ -172,6 +178,22 @@ function M.apply(bufnr, opts)
   map(bufnr, "n", "q", function()
     call("rv.review", "close")
   end, "rv: close review")
+end
+
+---Keymaps for Diffview-style old|new split buffers.
+---`q` closes the split and returns to unified/tree (does not close the review).
+---@param bufnr number
+function M.apply_split(bufnr)
+  if not keymaps_enabled() then
+    return
+  end
+  map(bufnr, "n", "q", function()
+    call("rv.review", "close_split")
+  end, "rv: close side-by-side split")
+  map(bufnr, "n", "T", function()
+    call("rv.review", "close_split")
+    call("rv.review", "toggle_mode")
+  end, "rv: toggle tree/unified")
 end
 
 function M.is_setup()

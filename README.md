@@ -5,7 +5,8 @@ Neovim multi-target code review plugin. Open GitHub PRs, remote compares, and lo
 ## Features
 
 - **Unified buffer** — one `filetype=rv` review buffer across all targets
-- **Tree mode** — file tree + detail pane (`:Rv mode tree`)
+- **Side-by-side split** — Diffview-style `OLD | NEW` with `diffthis` for a selected file (`gf` / `<CR>` / `gp`)
+- **Tree mode** — file tree + detail pane (`:Rv mode tree`); `<CR>` opens side-by-side for the file
 - **Multi-repo PRs + local** — `owner/repo#N`, PR URLs, `owner/repo:base...head`, local `base...head`, commit SHAs, and `base..head` ranges
 - **Comments** — visual/`c` add, list/edit/remove/clear; signs + virtual text
 - **Markdown yank** — `:Rv comments yank` / `gy` for clipboard export
@@ -103,17 +104,19 @@ Buffer-local (when `keymaps = true`, default):
 | `]t` / `[t` | next / prev target |
 | `T` | toggle tree / unified |
 | `za` / `<leader>re` | expand context |
-| `gf` / `<CR>` | open file at cursor |
+| `gf` / `<CR>` / `gp` | open Diffview-style side-by-side (`OLD \| NEW`, `diffthis`) |
 | `c` (n/v) | add comment |
 | `e` | edit comment under cursor |
 | `gl` | comment quickfix list |
 | `]c` / `[c` | next / prev comment |
 | `gy` | yank comments as markdown |
-| `q` | close review |
+| `q` | close review (in split panes: close split, return to unified/tree) |
 
 Multi-line comments: gutter sign on every covered line; gray text (`virt_lines`) under the block.
 
-Tree pane: `<CR>` opens file detail; `T` toggles back to unified; `q` closes.
+Tree pane: `<CR>` / `gf` opens side-by-side for the file; `T` toggles back to unified; `q` closes.
+
+Config: `diff.split = true` (default) enables the side-by-side view; set `false` to keep single-pane `gf`.
 
 Also: `:Rv mode` / `:Rv mode toggle`, `:Rv comments list|edit|next|prev`.
 
