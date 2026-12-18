@@ -145,6 +145,9 @@ print(md)
 print("--- end markdown ---")
 assert_true(type(md) == "string" and #md > 0, "markdown export non-empty")
 assert_true(md:find("e2e github comment", 1, true) ~= nil, "markdown contains comment body")
+if comment_line then
+  assert_true(md:find("pr#6", 1, true) ~= nil, "markdown uses pr#N ref (not raw OID)")
+end
 
 local yanked = comment.yank_markdown()
 assert_true(yanked:find("e2e github comment", 1, true) ~= nil, "yank markdown")

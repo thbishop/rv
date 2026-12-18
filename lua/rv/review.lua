@@ -138,7 +138,12 @@ local function comment_locator(bufnr, line1, line2)
       elseif type(t.repo) == "string" and t.repo ~= "" then
         repo = t.repo
       end
-      ref = td.head or t.head
+      -- Prefer readable pr#N for export; fall back to head OID/ref.
+      if t.kind == "pr" and t.number then
+        ref = "pr#" .. tostring(t.number)
+      else
+        ref = td.head or t.head
+      end
     end
   end
 
@@ -525,24 +530,40 @@ local function load_target_async(t)
         end
       end
 
-      local base = resolved.base or t.base
-      local head = resolved.head or t.head
+      local meta = resolved.meta or {}
+      -- Prefer OIDs from gh pr view when available (stable for shallow diffs).
+      local base = meta.baseRefOid or resolved.base or t.base
+      local head = meta.headRefOid or resolved.head or t.head
 
       if t.kind == "pr" and ok_git and type(git.fetch_pr) == "function" and t.number then
-        pcall(git.fetch_pr, repo_path, t.number)
+        pcall(git.fetch_pr, repo_path, t.number, {
+          base_ref = meta.baseRefName,
+          base_oid = meta.baseRefOid or base,
+          head_oid = meta.headRefOid or head,
+        })
         -- Common PR ref convention if base/head still unknown
         if not head then
-          head = string.format("refs/pull/%d/head", t.number)
+          head = string.format("refs/rv/pr/%d", t.number)
         end
         if not base then
-          base = string.format("refs/pull/%d/base", t.number)
+          base = meta.baseRefName or "HEAD"
+        end
+      elseif t.kind == "compare" and ok_git then
+        -- Ensure compare endpoints exist in the shallow cache.
+        if type(git.ensure_object) == "function" then
+          if base then
+            pcall(git.ensure_object, repo_path, base)
+          end
+          if head then
+            pcall(git.ensure_object, repo_path, head)
+          end
         end
       end
 
       if not ok_git or type(git.diff) ~= "function" then
         return fail("rv.git.diff unavailable")
       end
-      local okd, diff_text_or_files = pcall(git.diff, repo_path, base, head)
+      local okd, diff_text_or_files = pcall(git.diff, repo_path, base, head, { fetch_missing = true })
       if not okd then
         return fail(tostring(diff_text_or_files))
       end

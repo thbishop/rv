@@ -109,6 +109,70 @@ assert_true(ok_refresh, "refresh_decorations after add")
 comment.clear()
 assert_true(#comment.list() == 0, "comments cleared")
 
+-- PR targets should export ref as pr#N (not raw OID).
+local pr_model = model_mod.build({
+  {
+    target = {
+      id = "pr:octocat/Hello-World#6",
+      kind = "pr",
+      number = 6,
+      owner = "octocat",
+      repo = "Hello-World",
+      label = "octocat/Hello-World#6",
+      raw = "octocat/Hello-World#6",
+      base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    },
+    status = "ready",
+    repo_path = "/tmp/fake",
+    base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    files = {
+      {
+        path = "README",
+        status = "modified",
+        hunks = {
+          {
+            id = "h1",
+            header = "@@ -1 +1 @@",
+            old_start = 1,
+            old_count = 1,
+            new_start = 1,
+            new_count = 1,
+            lines = {
+              { type = "-", text = "old", old_line = 1 },
+              { type = "+", text = "new", new_line = 1 },
+            },
+          },
+        },
+      },
+    },
+  },
+})
+
+local ok_pr = pcall(review.open_model, pr_model, { mode = "unified" })
+assert_true(ok_pr, "open_model PR target")
+local pr_buf = review.get_state().main_bufnr
+local pr_line
+local pr_meta_all = render.get_all_meta(pr_buf)
+for lnum, meta in pairs(pr_meta_all) do
+  if meta.kind == "line" and meta.new_line then
+    pr_line = lnum
+    break
+  end
+end
+assert_true(pr_line ~= nil, "PR model has line meta")
+local cpr = comment.add({
+  bufnr = pr_buf,
+  start_line = pr_line,
+  end_line = pr_line,
+  body = "pr ref check",
+})
+assert_true(cpr.ref == "pr#6", "PR comment ref is pr#N not OID")
+assert_true(cpr.repo == "octocat/Hello-World", "PR comment repo")
+
+comment.clear()
+
 if failures > 0 then
   io.stderr:write(string.format("%d assertion(s) failed\n", failures))
   vim.cmd("cquit 1")

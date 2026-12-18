@@ -78,6 +78,53 @@ function M.fetch(repo_path, args)
   return true, ""
 end
 
+---True if rev resolves to an object in the local repo (commit preferred).
+---@param repo_path string
+---@param rev string
+---@return boolean
+function M.has_object(repo_path, rev)
+  if not rev or rev == "" then
+    return false
+  end
+  local _, _, code = util.system({ "git", "-C", repo_path, "cat-file", "-e", rev })
+  return code == 0
+end
+
+---Fetch a single object/rev into a shallow clone without unshallowing.
+---@param repo_path string
+---@param rev string
+---@return boolean, string
+function M.ensure_object(repo_path, rev)
+  if not rev or rev == "" then
+    return true, ""
+  end
+  if M.has_object(repo_path, rev) then
+    return true, ""
+  end
+  return M.fetch(repo_path, { "origin", rev })
+end
+
+---Deepen shallow history by N commits (default: config shallow_depth). Not a full unshallow.
+---@param repo_path string
+---@param amount number|nil
+---@return boolean, string
+function M.deepen(repo_path, amount)
+  local n = amount or config.get().cache.shallow_depth
+  local _, stderr, code = util.system({
+    "git",
+    "-C",
+    repo_path,
+    "fetch",
+    "--deepen",
+    tostring(n),
+    "origin",
+  })
+  if code ~= 0 then
+    return false, stderr
+  end
+  return true, ""
+end
+
 ---Ensure a bare clone exists and is fresh enough. Returns cache path.
 ---@param repo {host: string, owner: string, repo: string, force?: boolean}
 ---@return string, string|nil

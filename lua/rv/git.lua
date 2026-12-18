@@ -28,13 +28,41 @@ function M.ensure_repo(repo)
   return path
 end
 
+---Fetch PR head and ensure base/head objects exist in a shallow clone.
 ---@param repo_path string
 ---@param number number|string
+---@param opts {base_ref?: string, base_oid?: string, head_oid?: string}|nil
 ---@return boolean, string
-function M.fetch_pr(repo_path, number)
-  local ref = string.format("pull/%s/head:refs/rv/pr/%s", number, number)
+function M.fetch_pr(repo_path, number, opts)
+  opts = opts or {}
+  local ref = string.format("+pull/%s/head:refs/rv/pr/%s", number, number)
   local ok, err = cache.fetch(repo_path, { "origin", ref })
-  return ok, err
+  if not ok then
+    return false, err
+  end
+
+  -- Prefer branch tip under refs/rv/base/… so later deepen can extend it.
+  local base_ref = opts.base_ref
+  if type(base_ref) == "string" and base_ref ~= "" then
+    local safe = base_ref:gsub("/", "-")
+    local base_spec = string.format("+refs/heads/%s:refs/rv/base/%s", base_ref, safe)
+    -- Soft: OID fetch below still runs if the branch tip fetch fails.
+    cache.fetch(repo_path, { "origin", base_spec })
+  end
+
+  if opts.base_oid then
+    local okb, errb = cache.ensure_object(repo_path, opts.base_oid)
+    if not okb then
+      return false, errb
+    end
+  end
+  if opts.head_oid then
+    local okh, errh = cache.ensure_object(repo_path, opts.head_oid)
+    if not okh then
+      return false, errh
+    end
+  end
+  return true, ""
 end
 
 ---@param repo_path string
@@ -49,9 +77,61 @@ function M.fetch_refs(repo_path, refs)
 end
 
 ---@param repo_path string
+---@param rev string
+---@return boolean
+function M.has_object(repo_path, rev)
+  return cache.has_object(repo_path, rev)
+end
+
+---@param repo_path string
+---@param rev string
+---@return boolean, string
+function M.ensure_object(repo_path, rev)
+  return cache.ensure_object(repo_path, rev)
+end
+
+---@param err string
+---@return boolean
+local function is_missing_object_err(err)
+  if not err or err == "" then
+    return false
+  end
+  local lower = err:lower()
+  return lower:find("bad object", 1, true) ~= nil
+    or lower:find("not a valid object", 1, true) ~= nil
+    or lower:find("unknown revision", 1, true) ~= nil
+    or lower:find("invalid revision range", 1, true) ~= nil
+    or lower:find("invalid symmetric difference", 1, true) ~= nil
+    or lower:find("no merge base", 1, true) ~= nil
+    or lower:find("not a valid object name", 1, true) ~= nil
+    or lower:find("ambiguous argument", 1, true) ~= nil
+end
+
+---Fetch revs at shallow depth and deepen once (no full unshallow).
+---Re-fetching present tips expands their ancestry so three-dot merge-base can resolve.
+---@param repo_path string
+---@param revs string[]
+---@return boolean, string
+local function fetch_missing_once(repo_path, revs)
+  for _, rev in ipairs(revs) do
+    if rev and rev ~= "" then
+      local ok, err = cache.fetch(repo_path, { "origin", rev })
+      if not ok then
+        -- Fall back to ensure_object (no-op if already present) when tip fetch fails.
+        local ok2, err2 = cache.ensure_object(repo_path, rev)
+        if not ok2 then
+          return false, err ~= "" and err or err2
+        end
+      end
+    end
+  end
+  return cache.deepen(repo_path)
+end
+
+---@param repo_path string
 ---@param base string
 ---@param head string
----@param opts {three_dot?: boolean, cwd?: string}|nil
+---@param opts {three_dot?: boolean, cwd?: string, fetch_missing?: boolean}|nil
 ---@return string
 function M.diff(repo_path, base, head, opts)
   opts = opts or {}
@@ -67,6 +147,17 @@ function M.diff(repo_path, base, head, opts)
   local cwd = opts.cwd or repo_path
   local stdout, stderr, code = util.system(cmd, { cwd = cwd })
   if code ~= 0 and stdout == "" then
+    if opts.fetch_missing and is_missing_object_err(stderr) then
+      local okf, errf = fetch_missing_once(repo_path, { base, head })
+      if not okf then
+        error("rv.git.diff: " .. stderr .. " (fetch retry: " .. tostring(errf) .. ")")
+      end
+      stdout, stderr, code = util.system(cmd, { cwd = cwd })
+      if code ~= 0 and stdout == "" then
+        error("rv.git.diff: " .. stderr)
+      end
+      return stdout
+    end
     error("rv.git.diff: " .. stderr)
   end
   return stdout
