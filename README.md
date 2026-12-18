@@ -101,13 +101,21 @@ Buffer-local (when `keymaps = true`, default):
 | `]h` / `[h` | next / prev hunk |
 | `]f` / `[f` | next / prev file |
 | `]t` / `[t` | next / prev target |
+| `T` | toggle tree / unified |
 | `za` / `<leader>re` | expand context |
 | `gf` / `<CR>` | open file at cursor |
 | `c` (n/v) | add comment |
+| `e` | edit comment under cursor |
+| `gl` | comment quickfix list |
+| `]c` / `[c` | next / prev comment |
 | `gy` | yank comments as markdown |
 | `q` | close review |
 
-Tree pane: `<CR>` opens file detail; `q` closes.
+Multi-line comments: gutter sign on every covered line; gray text (`virt_lines`) under the block.
+
+Tree pane: `<CR>` opens file detail; `T` toggles back to unified; `q` closes.
+
+Also: `:Rv mode` / `:Rv mode toggle`, `:Rv comments list|edit|next|prev`.
 
 Comment float: `ZZ` / `<C-s>` save; `ZQ` / `q` cancel.
 

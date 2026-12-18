@@ -61,7 +61,11 @@ require("rv").list_targets()
 require("rv").refresh()
 ```
 
-Commands: `:Rv open …`, `:Rv add …`, `:Rv remove …`, `:Rv targets`, `:Rv mode tree|unified`.
+Commands: `:Rv open …`, `:Rv add …`, `:Rv remove …`, `:Rv targets`, `:Rv mode` / `toggle` / `tree` / `unified`, `:Rv comments edit`.
+
+Review keys: `T` toggle tree/unified; `c` add; `e` edit under cursor; `gl` comment quickfix; `]c`/`[c` next/prev; `gy` yank.
+
+Comment UI: signs on every covered line; gray virt_lines under the block (not eol-only).
 
 ### Target kinds
 

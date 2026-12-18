@@ -1043,6 +1043,20 @@ function M.set_mode(mode)
   persist()
 end
 
+---Toggle between unified and tree layouts.
+---@return "unified"|"tree"
+function M.toggle_mode()
+  local next_mode = state.mode == "tree" and "unified" or "tree"
+  M.set_mode(next_mode)
+  util.notify("mode " .. next_mode)
+  return next_mode
+end
+
+---@return "unified"|"tree"
+function M.get_mode()
+  return state.mode
+end
+
 function M.refresh()
   bump_load_gen()
   state.model = model_mod.placeholders(state.targets)

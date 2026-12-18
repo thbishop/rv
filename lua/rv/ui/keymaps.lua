@@ -57,6 +57,9 @@ function M.apply(bufnr, opts)
     map(bufnr, "n", "<CR>", function()
       call("rv.review", "tree_select")
     end, "rv: open file from tree")
+    map(bufnr, "n", "T", function()
+      call("rv.review", "toggle_mode")
+    end, "rv: toggle tree/unified")
     map(bufnr, "n", "q", function()
       call("rv.review", "close")
     end, "rv: close review")
@@ -134,6 +137,37 @@ function M.apply(bufnr, opts)
       comment.yank()
     end
   end, "rv: yank comments")
+
+  map(bufnr, "n", "e", function()
+    local ok, comment = pcall(require, "rv.comment")
+    if ok and type(comment.edit_under_cursor) == "function" then
+      comment.edit_under_cursor()
+    end
+  end, "rv: edit comment under cursor")
+
+  map(bufnr, "n", "gl", function()
+    local ok, comment = pcall(require, "rv.comment")
+    if ok and type(comment.open_list) == "function" then
+      comment.open_list()
+    end
+  end, "rv: comment quickfix list")
+
+  map(bufnr, "n", "]c", function()
+    local ok, comment = pcall(require, "rv.comment")
+    if ok and type(comment.next) == "function" then
+      comment.next()
+    end
+  end, "rv: next comment")
+  map(bufnr, "n", "[c", function()
+    local ok, comment = pcall(require, "rv.comment")
+    if ok and type(comment.prev) == "function" then
+      comment.prev()
+    end
+  end, "rv: prev comment")
+
+  map(bufnr, "n", "T", function()
+    call("rv.review", "toggle_mode")
+  end, "rv: toggle tree/unified")
 
   map(bufnr, "n", "q", function()
     call("rv.review", "close")

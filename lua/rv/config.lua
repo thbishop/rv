@@ -13,6 +13,8 @@ local M = {}
 ---@field float_height number
 ---@field sign_text string
 ---@field virtual_text boolean
+---@field virt_prefix string
+---@field wrap_at number
 
 ---@class rv.CacheConfig
 ---@field shallow_depth number
@@ -31,6 +33,8 @@ local defaults = {
     float_height = 8,
     sign_text = ">>",
     virtual_text = true,
+    virt_prefix = "  > ",
+    wrap_at = 80,
   },
   cache = {
     shallow_depth = 50,

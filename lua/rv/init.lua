@@ -98,6 +98,18 @@ M.comments = {
   edit = function(id)
     return comment.edit(id)
   end,
+  edit_under_cursor = function()
+    return comment.edit_under_cursor()
+  end,
+  list_ui = function()
+    return comment.open_list()
+  end,
+  next = function()
+    return comment.next()
+  end,
+  prev = function()
+    return comment.prev()
+  end,
   remove = function(id)
     return comment.remove(id)
   end,
@@ -112,7 +124,11 @@ M.comments = {
   end,
 }
 
+---@param mode "unified"|"tree"|"toggle"|nil
 function M.mode(mode)
+  if mode == nil or mode == "toggle" then
+    return review.toggle_mode()
+  end
   review.set_mode(mode)
 end
 

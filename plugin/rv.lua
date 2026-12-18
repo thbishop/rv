@@ -41,7 +41,12 @@ vim.api.nvim_create_user_command("Rv", function(opts)
   elseif sub == "refresh" then
     rv.refresh()
   elseif sub == "mode" then
-    rv.mode(args[2] or "unified")
+    local m = args[2]
+    if not m or m == "toggle" then
+      rv.mode("toggle")
+    else
+      rv.mode(m)
+    end
   elseif sub == "targets" then
     local targets = rv.list_targets()
     if #targets == 0 then
@@ -54,6 +59,8 @@ vim.api.nvim_create_user_command("Rv", function(opts)
   elseif sub == "comments" then
     local action = args[2] or "list"
     if action == "list" then
+      rv.comments.list_ui()
+    elseif action == "print" then
       local list = rv.comments.list()
       if #list == 0 then
         print("no comments")
@@ -68,6 +75,16 @@ vim.api.nvim_create_user_command("Rv", function(opts)
       rv.comments.clear()
     elseif action == "add" then
       rv.comments.add_visual()
+    elseif action == "edit" then
+      if args[3] then
+        rv.comments.edit(args[3])
+      else
+        rv.comments.edit_under_cursor()
+      end
+    elseif action == "next" then
+      rv.comments.next()
+    elseif action == "prev" then
+      rv.comments.prev()
     else
       vim.notify("[rv] unknown comments action: " .. action, vim.log.levels.ERROR)
     end
@@ -85,10 +102,10 @@ end, {
       end, { "open", "add", "remove", "refresh", "mode", "targets", "comments" })
     end
     if parts[2] == "mode" then
-      return { "unified", "tree" }
+      return { "unified", "tree", "toggle" }
     end
     if parts[2] == "comments" then
-      return { "list", "yank", "clear", "add" }
+      return { "list", "print", "yank", "clear", "add", "edit", "next", "prev" }
     end
     return {}
   end,
