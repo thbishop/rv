@@ -1,0 +1,132 @@
+---@mod rv.ui.keymaps Buffer-local review keymaps
+local config = require("rv.config")
+
+local M = {}
+
+local setup_done = false
+
+---Global setup hook (called from rv.setup). Buffer maps applied via apply().
+function M.setup()
+  setup_done = true
+end
+
+---@return boolean
+local function keymaps_enabled()
+  local km = config.get().keymaps
+  if km == false then
+    return false
+  end
+  return true
+end
+
+---@param bufnr number
+---@param mode string
+---@param lhs string
+---@param rhs string|function
+---@param desc string
+local function map(bufnr, mode, lhs, rhs, desc)
+  vim.keymap.set(mode, lhs, rhs, {
+    buffer = bufnr,
+    silent = true,
+    noremap = true,
+    desc = desc,
+  })
+end
+
+---Apply buffer-local review keymaps when config.keymaps is enabled.
+---@param bufnr number
+---@param opts {is_tree?: boolean}|nil
+function M.apply(bufnr, opts)
+  if not keymaps_enabled() then
+    return
+  end
+  opts = opts or {}
+
+  local function call(mod, fn, ...)
+    local ok, m = pcall(require, mod)
+    if not ok then
+      return
+    end
+    local f = m[fn]
+    if type(f) == "function" then
+      return f(...)
+    end
+  end
+
+  if opts.is_tree then
+    map(bufnr, "n", "<CR>", function()
+      call("rv.review", "tree_select")
+    end, "rv: open file from tree")
+    map(bufnr, "n", "q", function()
+      call("rv.review", "close")
+    end, "rv: close review")
+    return
+  end
+
+  map(bufnr, "n", "]h", function()
+    call("rv.ui.nav", "next_hunk", bufnr)
+    call("rv.review", "sync_preview")
+  end, "rv: next hunk")
+  map(bufnr, "n", "[h", function()
+    call("rv.ui.nav", "prev_hunk", bufnr)
+    call("rv.review", "sync_preview")
+  end, "rv: prev hunk")
+  map(bufnr, "n", "]f", function()
+    call("rv.ui.nav", "next_file", bufnr)
+  end, "rv: next file")
+  map(bufnr, "n", "[f", function()
+    call("rv.ui.nav", "prev_file", bufnr)
+  end, "rv: prev file")
+  map(bufnr, "n", "]t", function()
+    call("rv.ui.nav", "next_target", bufnr)
+  end, "rv: next target")
+  map(bufnr, "n", "[t", function()
+    call("rv.ui.nav", "prev_target", bufnr)
+  end, "rv: prev target")
+
+  map(bufnr, "n", "za", function()
+    call("rv.review", "expand_context")
+  end, "rv: expand context")
+  map(bufnr, "n", "<leader>re", function()
+    call("rv.review", "expand_context")
+  end, "rv: expand context")
+
+  map(bufnr, "n", "gf", function()
+    call("rv.review", "open_file_at_cursor")
+  end, "rv: open file")
+  map(bufnr, "n", "<CR>", function()
+    call("rv.review", "open_file_at_cursor")
+  end, "rv: open file")
+
+  map(bufnr, "n", "c", function()
+    local ok, comment = pcall(require, "rv.comment")
+    if ok and type(comment.add_visual) == "function" then
+      comment.add_visual()
+    end
+  end, "rv: add comment")
+  map(bufnr, "v", "c", function()
+    local ok, comment = pcall(require, "rv.comment")
+    if ok and type(comment.add_visual) == "function" then
+      comment.add_visual()
+    end
+  end, "rv: add comment")
+
+  map(bufnr, "n", "gy", function()
+    local ok, comment = pcall(require, "rv.comment")
+    if ok and type(comment.yank_markdown) == "function" then
+      comment.yank_markdown()
+    elseif ok and type(comment.yank) == "function" then
+      comment.yank()
+    end
+  end, "rv: yank comments")
+
+  map(bufnr, "n", "q", function()
+    call("rv.review", "close")
+  end, "rv: close review")
+end
+
+function M.is_setup()
+  return setup_done
+end
+
+return M

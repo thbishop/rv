@@ -1,0 +1,79 @@
+if vim.g.loaded_rv then
+  return
+end
+vim.g.loaded_rv = true
+
+local function load()
+  return require("rv")
+end
+
+vim.api.nvim_create_user_command("Rv", function(opts)
+  local rv = load()
+  local args = opts.fargs
+  local sub = args[1]
+  if not sub then
+    vim.notify("[rv] usage: :Rv open|add|remove|refresh|mode|comments|targets …", vim.log.levels.INFO)
+    return
+  end
+  if sub == "open" then
+    local targets = { unpack(args, 2) }
+    rv.open({ targets = targets })
+  elseif sub == "add" then
+    rv.add({ unpack(args, 2) })
+  elseif sub == "remove" then
+    rv.remove({ unpack(args, 2) })
+  elseif sub == "refresh" then
+    rv.refresh()
+  elseif sub == "mode" then
+    rv.mode(args[2] or "unified")
+  elseif sub == "targets" then
+    local targets = rv.list_targets()
+    if #targets == 0 then
+      print("no targets")
+      return
+    end
+    for _, t in ipairs(targets) do
+      print(string.format("%s\t%s", t.id, t.label or t.raw or ""))
+    end
+  elseif sub == "comments" then
+    local action = args[2] or "list"
+    if action == "list" then
+      local list = rv.comments.list()
+      if #list == 0 then
+        print("no comments")
+        return
+      end
+      for _, c in ipairs(list) do
+        print(string.format("%s %s:%d-%d %s", c.id, c.file, c.start_line, c.end_line, (c.body:gsub("\n", " "))))
+      end
+    elseif action == "yank" then
+      rv.comments.yank()
+    elseif action == "clear" then
+      rv.comments.clear()
+    elseif action == "add" then
+      rv.comments.add_visual()
+    else
+      vim.notify("[rv] unknown comments action: " .. action, vim.log.levels.ERROR)
+    end
+  else
+    vim.notify("[rv] unknown subcommand: " .. sub, vim.log.levels.ERROR)
+  end
+end, {
+  nargs = "*",
+  range = true,
+  complete = function(arglead, cmdline, _)
+    local parts = vim.split(cmdline, "%s+")
+    if #parts <= 2 then
+      return vim.tbl_filter(function(s)
+        return vim.startswith(s, arglead)
+      end, { "open", "add", "remove", "refresh", "mode", "targets", "comments" })
+    end
+    if parts[2] == "mode" then
+      return { "unified", "tree" }
+    end
+    if parts[2] == "comments" then
+      return { "list", "yank", "clear", "add" }
+    end
+    return {}
+  end,
+})

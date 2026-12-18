@@ -1,0 +1,18 @@
+# OS / editor
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Neovim help tags (generated)
+/doc/tags
+
+# Lua / local tooling
+*.log
+/luacov.*
+/.luarocks/
+/.repro/
+/.tests/
+/build/
+/debug/
+node_modules/
