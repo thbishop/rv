@@ -561,9 +561,25 @@ local function files_from_diff(git, diff_text_or_files)
   return {}
 end
 
----Load a single target asynchronously (never blocks UI).
----TODO: move heavy work to vim.system callbacks; currently sync-in-schedule but
----guarded by load_gen + membership so stale finishes cannot corrupt state.
+---Run a subprocess via util.system_async; cb(ok, stdout, stderr, code) on main thread.
+---@param cmd string[]
+---@param opts {cwd?: string, env?: table<string, string>, timeout?: number}|nil
+---@param cb fun(ok: boolean, stdout: string, stderr: string, code: number)
+local function run_job(cmd, opts, cb)
+  opts = opts or {}
+  util.system_async(cmd, {
+    cwd = opts.cwd,
+    env = opts.env,
+    timeout = opts.timeout,
+    on_exit = function(stdout, stderr, code)
+      cb(code == 0, stdout, stderr, code)
+    end,
+  })
+end
+
+---Load a single target asynchronously (never blocks UI on gh/git network waits).
+---Uses vim.system callbacks for gh, clone/fetch, and diff. Guards: load_gen + membership.
+---Remaining brief sync spots: flock under contention, local fs checks, git_root, parse.
 ---@param t rv.Target
 local function load_target_async(t)
   local gen = load_gen
@@ -573,118 +589,121 @@ local function load_target_async(t)
     status = "loading",
   })
 
-  vim.schedule(function()
-    local function fail(err)
+  local function still_valid(target_id)
+    return gen == load_gen and target_in_state(target_id or t.id)
+  end
+
+  local function fail(err, target)
+    target = target or t
+    if not still_valid(target.id) then
+      return
+    end
+    finish_target({
+      target = target,
+      files = {},
+      status = "error",
+      error = err,
+    }, target, gen)
+  end
+
+  local ok_git, git = pcall(require, "rv.git")
+  local ok_gh, github = pcall(require, "rv.github")
+
+  -- Local kinds: local_branch, commit, range — always use on-disk worktree, never COW/cache.
+  if t.kind == "local_branch" or t.kind == "commit" or t.kind == "range" then
+    if not t.local_path or t.local_path == "" then
+      fail("local review requires local_path (pass cwd or local_path to rv.open / rv.add)")
+      return
+    end
+    local target_mod = require("rv.target")
+    local ok_root, repo_path = pcall(target_mod.git_root, t.local_path)
+    if not ok_root then
+      fail(tostring(repo_path))
+      return
+    end
+    t.local_path = repo_path
+
+    local base = t.base
+    local head = t.head
+    if t.kind == "commit" then
+      base = t.head .. "^"
+      head = t.head
+    end
+    if not ok_git then
+      fail("rv.git not available")
+      return
+    end
+
+    local function on_diff(okd, diff_text_or_err)
+      if not still_valid() then
+        return
+      end
+      if not okd then
+        fail(tostring(diff_text_or_err))
+        return
+      end
+      local files, nerr = files_from_diff(git, diff_text_or_err)
+      if not files then
+        fail(nerr)
+        return
+      end
       finish_target({
         target = t,
-        files = {},
-        status = "error",
-        error = err,
+        files = files,
+        status = "ready",
+        repo_path = repo_path,
+        base = base,
+        head = head,
       }, t, gen)
     end
 
-    local ok_body, body_err = pcall(function()
-      local ok_git, git = pcall(require, "rv.git")
-      local ok_gh, github = pcall(require, "rv.github")
+    -- range: two-dot; local_branch/commit: three-dot via local_diff_async.
+    if t.kind == "range" then
+      if type(git.diff_async) ~= "function" then
+        fail("rv.git.diff_async unavailable")
+        return
+      end
+      git.diff_async(repo_path, base, head, {
+        cwd = repo_path,
+        three_dot = false,
+      }, on_diff)
+    else
+      local diff_fn = git.local_diff_async or git.diff_async
+      if type(diff_fn) ~= "function" then
+        fail("rv.git.diff_async unavailable")
+        return
+      end
+      diff_fn(repo_path, base, head, nil, on_diff)
+    end
+    return
+  end
 
-      -- Local kinds: local_branch, commit, range — always use on-disk worktree, never COW/cache.
-      if t.kind == "local_branch" or t.kind == "commit" or t.kind == "range" then
-        if not t.local_path or t.local_path == "" then
-          return fail(
-            "local review requires local_path (pass cwd or local_path to rv.open / rv.add)"
-          )
-        end
-        local target_mod = require("rv.target")
-        local ok_root, repo_path = pcall(target_mod.git_root, t.local_path)
-        if not ok_root then
-          return fail(tostring(repo_path))
-        end
-        t.local_path = repo_path
-
-        local base = t.base
-        local head = t.head
-        if t.kind == "commit" then
-          base = t.head .. "^"
-          head = t.head
-        end
-        if not ok_git then
-          return fail("rv.git not available")
-        end
-        if type(git.diff) ~= "function" and type(git.local_diff) ~= "function" then
-          return fail("rv.git.diff unavailable")
-        end
-
-        -- range: two-dot (base head); local_branch/commit: three-dot via local_diff.
-        local okd, diff_text_or_files
-        if t.kind == "range" then
-          okd, diff_text_or_files = pcall(git.diff, repo_path, base, head, {
-            cwd = repo_path,
-            three_dot = false,
-          })
-        else
-          local diff_fn = git.local_diff or git.diff
-          okd, diff_text_or_files = pcall(diff_fn, repo_path, base, head)
-        end
-        if not okd then
-          return fail(tostring(diff_text_or_files))
-        end
-        local files, nerr = files_from_diff(git, diff_text_or_files)
-        if not files then
-          return fail(nerr)
-        end
-        return finish_target({
-          target = t,
-          files = files,
-          status = "ready",
-          repo_path = repo_path,
-          base = base,
-          head = head,
-        }, t, gen)
+  -- Remote PR / compare
+  if t.kind == "pr" or t.kind == "compare" then
+    local function after_resolved(resolved)
+      if not still_valid(resolved.id or t.id) then
+        return
       end
 
-      -- Remote PR / compare
-      if t.kind == "pr" or t.kind == "compare" then
-        local resolved = t
-        if t.kind == "pr" and ok_gh and type(github.resolve_pr_target) == "function" then
-          local okr, res = pcall(github.resolve_pr_target, t)
-          if not okr then
-            return fail(tostring(res))
-          end
-          resolved = res or t
-        end
+      local host = resolved.host or t.host or util.gh_host()
+      local owner = resolved.owner or t.owner
+      local repo = resolved.repo or t.repo
+      if not owner or not repo then
+        fail("missing owner/repo", resolved)
+        return
+      end
 
-        local host = resolved.host or t.host or require("rv.util").gh_host()
-        local owner = resolved.owner or t.owner
-        local repo = resolved.repo or t.repo
-        if not owner or not repo then
-          return fail("missing owner/repo")
-        end
+      local session_id = state.session and state.session.id
+      local ensure_opts = {
+        host = host,
+        owner = owner,
+        repo = repo,
+        session_id = session_id,
+      }
 
-        local session_id = state.session and state.session.id
-        local ensure_opts = {
-          host = host,
-          owner = owner,
-          repo = repo,
-          session_id = session_id,
-        }
-        local repo_path
-        if ok_git and type(git.ensure_repo) == "function" then
-          local oke, path_or_err = pcall(git.ensure_repo, ensure_opts)
-          if not oke then
-            return fail(tostring(path_or_err))
-          end
-          repo_path = path_or_err
-        else
-          local okc, cache = pcall(require, "rv.cache")
-          if okc and type(cache.ensure) == "function" then
-            local path, err = cache.ensure(ensure_opts)
-            if err then
-              return fail(err)
-            end
-            repo_path = path
-          else
-            return fail("rv.git.ensure_repo / rv.cache unavailable")
-          end
+      local function after_repo(repo_path)
+        if not still_valid(resolved.id or t.id) then
+          return
         end
 
         local meta = resolved.meta or {}
@@ -692,59 +711,178 @@ local function load_target_async(t)
         local base = meta.baseRefOid or resolved.base or t.base
         local head = meta.headRefOid or resolved.head or t.head
 
-        if t.kind == "pr" and ok_git and type(git.fetch_pr) == "function" and t.number then
-          pcall(git.fetch_pr, repo_path, t.number, {
+        local function do_diff()
+          if not still_valid(resolved.id or t.id) then
+            return
+          end
+          if not ok_git or type(git.diff_async) ~= "function" then
+            fail("rv.git.diff_async unavailable", resolved)
+            return
+          end
+          git.diff_async(repo_path, base, head, { fetch_missing = true }, function(okd, diff_text_or_err)
+            if not still_valid(resolved.id or t.id) then
+              return
+            end
+            if not okd then
+              fail(tostring(diff_text_or_err), resolved)
+              return
+            end
+            local files, nerr = files_from_diff(git, diff_text_or_err)
+            if not files then
+              fail(nerr, resolved)
+              return
+            end
+            finish_target({
+              target = resolved,
+              files = files,
+              status = "ready",
+              repo_path = repo_path,
+              base = base,
+              head = head,
+            }, resolved, gen)
+          end)
+        end
+
+        if t.kind == "pr" and ok_git and t.number then
+          local fetch_opts = {
             base_ref = meta.baseRefName,
             base_oid = meta.baseRefOid or base,
             head_oid = meta.headRefOid or head,
-          })
-          -- Common PR ref convention if base/head still unknown
-          if not head then
-            head = string.format("refs/rv/pr/%d", t.number)
-          end
-          if not base then
-            base = meta.baseRefName or "HEAD"
-          end
-        elseif t.kind == "compare" and ok_git then
-          -- Ensure compare endpoints exist in the shallow cache.
-          if type(git.ensure_object) == "function" then
-            if base then
-              pcall(git.ensure_object, repo_path, base)
+          }
+          local function after_fetch()
+            if not head then
+              head = string.format("refs/rv/pr/%d", t.number)
             end
-            if head then
-              pcall(git.ensure_object, repo_path, head)
+            if not base then
+              base = meta.baseRefName or "HEAD"
             end
+            do_diff()
           end
+          if type(git.fetch_pr_async) == "function" then
+            git.fetch_pr_async(repo_path, t.number, fetch_opts, function(_okf, _errf)
+              if not still_valid(resolved.id or t.id) then
+                return
+              end
+              -- Soft: still try diff even if fetch fails (objects may already exist).
+              after_fetch()
+            end)
+          elseif type(git.fetch_pr) == "function" then
+            -- Fallback: sync fetch_pr (brief block); prefer async path above.
+            pcall(git.fetch_pr, repo_path, t.number, fetch_opts)
+            after_fetch()
+          else
+            after_fetch()
+          end
+          return
         end
 
-        if not ok_git or type(git.diff) ~= "function" then
-          return fail("rv.git.diff unavailable")
+        if t.kind == "compare" and ok_git then
+          local revs = {}
+          if base then
+            revs[#revs + 1] = base
+          end
+          if head then
+            revs[#revs + 1] = head
+          end
+          local ri = 1
+          local function next_obj()
+            if ri > #revs then
+              do_diff()
+              return
+            end
+            local rev = revs[ri]
+            ri = ri + 1
+            local ensure_fn = git.ensure_object_async or function(rp, r, cb)
+              local ok, err = git.ensure_object(rp, r)
+              cb(ok, err)
+            end
+            ensure_fn(repo_path, rev, function()
+              if not still_valid(resolved.id or t.id) then
+                return
+              end
+              next_obj()
+            end)
+          end
+          next_obj()
+          return
         end
-        local okd, diff_text_or_files = pcall(git.diff, repo_path, base, head, { fetch_missing = true })
-        if not okd then
-          return fail(tostring(diff_text_or_files))
-        end
-        local files, nerr = files_from_diff(git, diff_text_or_files)
-        if not files then
-          return fail(nerr)
-        end
-        return finish_target({
-          target = resolved,
-          files = files,
-          status = "ready",
-          repo_path = repo_path,
-          base = base,
-          head = head,
-        }, resolved, gen)
+
+        do_diff()
       end
 
-      return fail("unsupported target kind: " .. tostring(t.kind))
-    end)
-
-    if not ok_body then
-      fail(tostring(body_err))
+      if ok_git and type(git.ensure_repo_async) == "function" then
+        git.ensure_repo_async(ensure_opts, function(oke, path_or_err)
+          if not still_valid(resolved.id or t.id) then
+            return
+          end
+          if not oke then
+            fail(tostring(path_or_err), resolved)
+            return
+          end
+          after_repo(path_or_err)
+        end)
+      elseif ok_git and type(git.ensure_repo) == "function" then
+        local oke, path_or_err = pcall(git.ensure_repo, ensure_opts)
+        if not oke then
+          fail(tostring(path_or_err), resolved)
+          return
+        end
+        after_repo(path_or_err)
+      else
+        local okc, cache = pcall(require, "rv.cache")
+        if okc and type(cache.ensure_async) == "function" then
+          cache.ensure_async(ensure_opts, function(path, err)
+            if not still_valid(resolved.id or t.id) then
+              return
+            end
+            if err then
+              fail(err, resolved)
+              return
+            end
+            after_repo(path)
+          end)
+        elseif okc and type(cache.ensure) == "function" then
+          local path, err = cache.ensure(ensure_opts)
+          if err then
+            fail(err, resolved)
+            return
+          end
+          after_repo(path)
+        else
+          fail("rv.git.ensure_repo / rv.cache unavailable", resolved)
+        end
+      end
     end
-  end)
+
+    if t.kind == "pr" and ok_gh then
+      if type(github.resolve_pr_target_async) == "function" then
+        github.resolve_pr_target_async(t, function(okr, res)
+          if not still_valid() then
+            return
+          end
+          if not okr then
+            fail(tostring(res))
+            return
+          end
+          after_resolved(res or t)
+        end)
+      elseif type(github.resolve_pr_target) == "function" then
+        local okr, res = pcall(github.resolve_pr_target, t)
+        if not okr then
+          fail(tostring(res))
+          return
+        end
+        after_resolved(res or t)
+      else
+        after_resolved(t)
+      end
+    else
+      after_resolved(t)
+    end
+    return
+  end
+
+  fail("unsupported target kind: " .. tostring(t.kind))
 end
 
 local function load_all_async()
@@ -934,5 +1072,6 @@ M._bump_load_gen = bump_load_gen
 M._load_gen = function()
   return load_gen
 end
+M._run_job = run_job
 
 return M

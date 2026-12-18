@@ -68,18 +68,24 @@ function M.system(cmd, opts)
   return result.stdout or "", result.stderr or "", result.code or -1
 end
 
----Run a command asynchronously.
+---Run a command asynchronously. Callback runs on vim.schedule (main thread).
+---Same env semantics as `system`: when `opts.env` is set, vim.system replaces the
+---whole environment — merge with `vim.fn.environ()` first if you need inheritance.
 ---@param cmd string[]
----@param opts {cwd?: string, stdin?: string, env?: table<string, string>, on_exit: fun(stdout: string, stderr: string, code: number)}
+---@param opts {cwd?: string, stdin?: string, timeout?: number, env?: table<string, string>, on_exit: fun(stdout: string, stderr: string, code: number)}
 function M.system_async(cmd, opts)
+  opts = opts or {}
   vim.system(cmd, {
     cwd = opts.cwd,
     stdin = opts.stdin,
     text = true,
+    timeout = opts.timeout,
     env = opts.env,
   }, function(result)
     vim.schedule(function()
-      opts.on_exit(result.stdout or "", result.stderr or "", result.code or -1)
+      if type(opts.on_exit) == "function" then
+        opts.on_exit(result.stdout or "", result.stderr or "", result.code or -1)
+      end
     end)
   end)
 end

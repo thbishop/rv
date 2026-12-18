@@ -65,9 +65,14 @@ end
 ---@param n number
 ---@return boolean changed
 local function expand_hunk(td, file, hunk, n)
-  local new_lines = show_lines(td.repo_path, td.head, file.path)
-  local old_path = file.old_path or file.path
-  local old_lines = show_lines(td.repo_path, td.base, old_path)
+  local path = file.path or file.new_path
+  local new_lines = show_lines(td.repo_path, td.head, path)
+  -- Only fetch base/old when head/new is unavailable.
+  local old_lines = nil
+  if not new_lines then
+    local old_path = file.old_path or path
+    old_lines = show_lines(td.repo_path, td.base, old_path)
+  end
 
   if not new_lines and not old_lines then
     return false
@@ -78,22 +83,27 @@ local function expand_hunk(td, file, hunk, n)
 
   if new_lines then
     local ns, ne = hunk_span(hunk, "new")
+    local old_start = hunk.old_start or 1
+    local new_start = hunk.new_start or 1
     local from = math.max(1, ns - n)
     local to = math.min(#new_lines, ne + n)
     for i = from, ns - 1 do
+      local approx_old = old_start + (i - new_start)
       before[#before + 1] = {
         type = " ",
         text = new_lines[i],
         new_line = i,
-        old_line = nil,
+        -- Approximate pairing for context outside the hunk.
+        old_line = approx_old >= 1 and approx_old or nil,
       }
     end
     for i = ne + 1, to do
+      local approx_old = old_start + (i - new_start)
       after[#after + 1] = {
         type = " ",
         text = new_lines[i],
         new_line = i,
-        old_line = nil,
+        old_line = approx_old >= 1 and approx_old or nil,
       }
     end
   elseif old_lines then

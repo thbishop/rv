@@ -88,6 +88,20 @@ local ok_fetch, err_fetch = git.fetch_refs(shallow2, {
 assert_true(ok_fetch, "fetch_refs base" .. (ok_fetch and "" or (": " .. tostring(err_fetch))))
 assert_true(cache.has_object(shallow2, "refs/rv/base/main"), "refs/rv/base/main exists")
 
+-- fetch_pr batches PR head + base branch into one fetch when both are needed.
+run({ "git", "update-ref", "refs/pull/1/head", new_oid }, upstream)
+local shallow3 = util.join_path(tmp, "shallow3.git")
+run({ "git", "clone", "--bare", "--depth", "1", "--no-local", upstream_url, shallow3 })
+local ok_pr, err_pr = git.fetch_pr(shallow3, 1, {
+  base_ref = "main",
+  head_oid = new_oid,
+  base_oid = old_oid,
+})
+assert_true(ok_pr, "fetch_pr batched" .. (ok_pr and "" or (": " .. tostring(err_pr))))
+assert_true(cache.has_object(shallow3, "refs/rv/pr/1"), "fetch_pr wrote refs/rv/pr/1")
+assert_true(cache.has_object(shallow3, "refs/rv/base/main"), "fetch_pr wrote refs/rv/base/main")
+assert_true(cache.has_object(shallow3, old_oid), "fetch_pr ensured base_oid")
+
 -- Comment-ref preference covered in integration test; smoke the format here.
 assert_eq("pr#" .. tostring(6), "pr#6", "pr# ref format")
 

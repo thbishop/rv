@@ -28,6 +28,19 @@ function M.ensure_repo(repo)
   return path
 end
 
+---Async ensure_repo. Callback: `cb(ok, path_or_err)`.
+---@param repo {host: string, owner: string, repo: string, force?: boolean, session_id?: string, url?: string}
+---@param cb fun(ok: boolean, path_or_err: string)
+function M.ensure_repo_async(repo, cb)
+  cache.ensure_async(repo, function(path, err)
+    if err then
+      cb(false, "rv.git.ensure_repo: " .. err)
+      return
+    end
+    cb(true, path)
+  end)
+end
+
 ---Fetch PR head and ensure base/head objects exist in a shallow clone.
 ---@param repo_path string
 ---@param number number|string
@@ -36,33 +49,120 @@ end
 function M.fetch_pr(repo_path, number, opts)
   opts = opts or {}
   local ref = string.format("+pull/%s/head:refs/rv/pr/%s", number, number)
-  local ok, err = cache.fetch(repo_path, { "origin", ref })
-  if not ok then
-    return false, err
-  end
 
   -- Prefer branch tip under refs/rv/base/… so later deepen can extend it.
+  local base_spec = nil
   local base_ref = opts.base_ref
   if type(base_ref) == "string" and base_ref ~= "" then
     local safe = base_ref:gsub("/", "-")
-    local base_spec = string.format("+refs/heads/%s:refs/rv/base/%s", base_ref, safe)
-    -- Soft: OID fetch below still runs if the branch tip fetch fails.
-    cache.fetch(repo_path, { "origin", base_spec })
+    base_spec = string.format("+refs/heads/%s:refs/rv/base/%s", base_ref, safe)
   end
 
-  if opts.base_oid then
+  if base_spec then
+    -- One network round-trip for PR head + base branch when both needed.
+    local ok = cache.fetch(repo_path, { "origin", ref, base_spec })
+    if not ok then
+      -- Combined fetch can fail if base branch is missing; head is required, base soft.
+      local okh, errh = cache.fetch(repo_path, { "origin", ref })
+      if not okh then
+        return false, errh
+      end
+      cache.fetch(repo_path, { "origin", base_spec })
+    end
+  else
+    local ok, err = cache.fetch(repo_path, { "origin", ref })
+    if not ok then
+      return false, err
+    end
+  end
+
+  if opts.base_oid and not cache.has_object(repo_path, opts.base_oid) then
     local okb, errb = cache.ensure_object(repo_path, opts.base_oid)
     if not okb then
       return false, errb
     end
   end
-  if opts.head_oid then
+  if opts.head_oid and not cache.has_object(repo_path, opts.head_oid) then
     local okh, errh = cache.ensure_object(repo_path, opts.head_oid)
     if not okh then
       return false, errh
     end
   end
   return true, ""
+end
+
+---Async fetch_pr. Callback: `cb(ok, err)`.
+---@param repo_path string
+---@param number number|string
+---@param opts {base_ref?: string, base_oid?: string, head_oid?: string}|nil
+---@param cb fun(ok: boolean, err: string)
+function M.fetch_pr_async(repo_path, number, opts, cb)
+  opts = opts or {}
+  local ref = string.format("+pull/%s/head:refs/rv/pr/%s", number, number)
+
+  local base_spec = nil
+  local base_ref = opts.base_ref
+  if type(base_ref) == "string" and base_ref ~= "" then
+    local safe = base_ref:gsub("/", "-")
+    base_spec = string.format("+refs/heads/%s:refs/rv/base/%s", base_ref, safe)
+  end
+
+  local function ensure_oids()
+    local function ensure_head()
+      if not opts.head_oid or cache.has_object(repo_path, opts.head_oid) then
+        cb(true, "")
+        return
+      end
+      cache.ensure_object_async(repo_path, opts.head_oid, function(okh, errh)
+        if not okh then
+          cb(false, errh)
+          return
+        end
+        cb(true, "")
+      end)
+    end
+
+    if opts.base_oid and not cache.has_object(repo_path, opts.base_oid) then
+      cache.ensure_object_async(repo_path, opts.base_oid, function(okb, errb)
+        if not okb then
+          cb(false, errb)
+          return
+        end
+        ensure_head()
+      end)
+    else
+      ensure_head()
+    end
+  end
+
+  local function after_head_fetch(ok, err)
+    if not ok then
+      cb(false, err)
+      return
+    end
+    ensure_oids()
+  end
+
+  if base_spec then
+    cache.fetch_async(repo_path, { "origin", ref, base_spec }, function(ok)
+      if ok then
+        after_head_fetch(true, "")
+        return
+      end
+      -- Combined fetch can fail if base branch is missing; head is required, base soft.
+      cache.fetch_async(repo_path, { "origin", ref }, function(okh, errh)
+        if not okh then
+          after_head_fetch(false, errh)
+          return
+        end
+        cache.fetch_async(repo_path, { "origin", base_spec }, function()
+          after_head_fetch(true, "")
+        end)
+      end)
+    end)
+  else
+    cache.fetch_async(repo_path, { "origin", ref }, after_head_fetch)
+  end
 end
 
 ---@param repo_path string
@@ -88,6 +188,14 @@ end
 ---@return boolean, string
 function M.ensure_object(repo_path, rev)
   return cache.ensure_object(repo_path, rev)
+end
+
+---Async ensure_object. Callback: `cb(ok, err, oid)`.
+---@param repo_path string
+---@param rev string
+---@param cb fun(ok: boolean, err: string, oid: string|nil)
+function M.ensure_object_async(repo_path, rev, cb)
+  cache.ensure_object_async(repo_path, rev, cb)
 end
 
 ---@param err string
@@ -129,14 +237,44 @@ local function fetch_missing_once(repo_path, revs)
 end
 
 ---@param repo_path string
+---@param revs string[]
+---@param cb fun(ok: boolean, err: string)
+local function fetch_missing_once_async(repo_path, revs, cb)
+  local i = 1
+  local function next_rev()
+    while i <= #revs and (not revs[i] or revs[i] == "") do
+      i = i + 1
+    end
+    if i > #revs then
+      cache.deepen_async(repo_path, nil, cb)
+      return
+    end
+    local rev = revs[i]
+    i = i + 1
+    cache.fetch_async(repo_path, { "origin", rev }, function(ok, err)
+      if not ok then
+        cache.ensure_object_async(repo_path, rev, function(ok2, err2)
+          if not ok2 then
+            cb(false, err ~= "" and err or err2)
+            return
+          end
+          next_rev()
+        end)
+        return
+      end
+      next_rev()
+    end)
+  end
+  next_rev()
+end
+
 ---@param base string
 ---@param head string
----@param opts {three_dot?: boolean, cwd?: string, fetch_missing?: boolean}|nil
----@return string
-function M.diff(repo_path, base, head, opts)
+---@param opts {three_dot?: boolean}|nil
+---@return string[]
+local function build_diff_cmd(base, head, opts)
   opts = opts or {}
   local three = opts.three_dot ~= false
-  local range = three and (base .. "..." .. head) or nil
   local cmd = {
     "git",
     "-c",
@@ -148,11 +286,22 @@ function M.diff(repo_path, base, head, opts)
     "--dst-prefix=b/",
   }
   if three then
-    cmd[#cmd + 1] = range
+    cmd[#cmd + 1] = base .. "..." .. head
   else
     cmd[#cmd + 1] = base
     cmd[#cmd + 1] = head
   end
+  return cmd
+end
+
+---@param repo_path string
+---@param base string
+---@param head string
+---@param opts {three_dot?: boolean, cwd?: string, fetch_missing?: boolean}|nil
+---@return string
+function M.diff(repo_path, base, head, opts)
+  opts = opts or {}
+  local cmd = build_diff_cmd(base, head, opts)
   local cwd = opts.cwd or repo_path
   local stdout, stderr, code = util.system(cmd, { cwd = cwd })
   if code ~= 0 and stdout == "" then
@@ -170,6 +319,43 @@ function M.diff(repo_path, base, head, opts)
     error("rv.git.diff: " .. stderr)
   end
   return stdout
+end
+
+---Async diff. Callback: `cb(ok, stdout_or_err)`.
+---@param repo_path string
+---@param base string
+---@param head string
+---@param opts {three_dot?: boolean, cwd?: string, fetch_missing?: boolean}|nil
+---@param cb fun(ok: boolean, stdout_or_err: string)
+function M.diff_async(repo_path, base, head, opts, cb)
+  opts = opts or {}
+  local cmd = build_diff_cmd(base, head, opts)
+  local cwd = opts.cwd or repo_path
+
+  local function run_once(after_fetch)
+    util.system_async(cmd, {
+      cwd = cwd,
+      on_exit = function(stdout, stderr, code)
+        if code ~= 0 and stdout == "" then
+          if not after_fetch and opts.fetch_missing and is_missing_object_err(stderr) then
+            fetch_missing_once_async(repo_path, { base, head }, function(okf, errf)
+              if not okf then
+                cb(false, "rv.git.diff: " .. stderr .. " (fetch retry: " .. tostring(errf) .. ")")
+                return
+              end
+              run_once(true)
+            end)
+            return
+          end
+          cb(false, "rv.git.diff: " .. stderr)
+          return
+        end
+        cb(true, stdout)
+      end,
+    })
+  end
+
+  run_once(false)
 end
 
 ---@param repo_path string
@@ -228,6 +414,25 @@ function M.local_diff(cwd, base, head, opts)
     three_dot = three_dot,
     fetch_missing = opts.fetch_missing,
   })
+end
+
+---Async local_diff. Callback: `cb(ok, stdout_or_err)`.
+---@param cwd string
+---@param base string
+---@param head string
+---@param opts {three_dot?: boolean, fetch_missing?: boolean}|nil
+---@param cb fun(ok: boolean, stdout_or_err: string)
+function M.local_diff_async(cwd, base, head, opts, cb)
+  opts = opts or {}
+  local three_dot = opts.three_dot
+  if three_dot == nil then
+    three_dot = true
+  end
+  M.diff_async(cwd, base, head, {
+    cwd = cwd,
+    three_dot = three_dot,
+    fetch_missing = opts.fetch_missing,
+  }, cb)
 end
 
 ---@param path string|nil

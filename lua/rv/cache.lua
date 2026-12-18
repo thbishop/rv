@@ -100,6 +100,49 @@ local function git_system(cmd, opts)
   })
 end
 
+---@param cmd string[]
+---@param opts {cwd?: string, stdin?: string, timeout?: number}|nil
+---@param cb fun(stdout: string, stderr: string, code: number)
+local function git_system_async(cmd, opts, cb)
+  opts = opts or {}
+  util.system_async(cmd, {
+    cwd = opts.cwd,
+    stdin = opts.stdin,
+    timeout = opts.timeout,
+    env = git_net_env(),
+    on_exit = cb,
+  })
+end
+
+---Acquire exclusive lock; `release()` must be called exactly once (may be async later).
+---Note: flock itself can block the main thread under contention.
+---@param lock_path string
+---@param on_locked fun(release: fun()|nil, err: string|nil)
+local function with_lock_async(lock_path, on_locked)
+  util.ensure_dir(vim.fn.fnamemodify(lock_path, ":h"))
+  local fd, open_err = vim.uv.fs_open(lock_path, "a+", 420) -- 0644
+  if not fd then
+    on_locked(nil, open_err or "fs_open failed")
+    return
+  end
+  local locked, lock_err = flock(fd, "ex")
+  if not locked then
+    pcall(vim.uv.fs_close, fd)
+    on_locked(nil, lock_err)
+    return
+  end
+  local released = false
+  local function release()
+    if released then
+      return
+    end
+    released = true
+    pcall(flock, fd, "un")
+    pcall(vim.uv.fs_close, fd)
+  end
+  on_locked(release, nil)
+end
+
 ---@param path string
 ---@return boolean
 function M.is_bare(path)
@@ -302,8 +345,8 @@ end
 
 ---@param repo_path string
 ---@param args string[]|nil
----@return boolean, string, string|nil oid
-function M.fetch(repo_path, args)
+---@return string[], {raw: string, dest: string|nil}[]
+local function build_fetch_cmd(repo_path, args)
   local depth = config.get().cache.shallow_depth
   local cmd = { "git", "-C", repo_path, "fetch", "--depth", tostring(depth) }
 
@@ -325,17 +368,45 @@ function M.fetch(repo_path, args)
     cmd[#cmd + 1] = "+refs/heads/*:refs/heads/*"
     cmd[#cmd + 1] = "+refs/tags/*:refs/tags/*"
   end
+  return cmd, tracked
+end
 
-  local _, stderr, code = git_system(cmd)
-  if code ~= 0 then
-    return false, stderr, nil
-  end
-
+---@param repo_path string
+---@param tracked {raw: string, dest: string|nil}[]
+---@return string|nil oid
+local function pin_tracked(repo_path, tracked)
   local last_oid = nil
   for _, t in ipairs(tracked) do
     last_oid = pin_after_fetch(repo_path, t.raw, t.dest) or last_oid
   end
-  return true, "", last_oid
+  return last_oid
+end
+
+---@param repo_path string
+---@param args string[]|nil
+---@return boolean, string, string|nil oid
+function M.fetch(repo_path, args)
+  local cmd, tracked = build_fetch_cmd(repo_path, args)
+  local _, stderr, code = git_system(cmd)
+  if code ~= 0 then
+    return false, stderr, nil
+  end
+  return true, "", pin_tracked(repo_path, tracked)
+end
+
+---Async fetch. Callback: `cb(ok, err, oid)`.
+---@param repo_path string
+---@param args string[]|nil
+---@param cb fun(ok: boolean, err: string, oid: string|nil)
+function M.fetch_async(repo_path, args, cb)
+  local cmd, tracked = build_fetch_cmd(repo_path, args)
+  git_system_async(cmd, {}, function(_, stderr, code)
+    if code ~= 0 then
+      cb(false, stderr, nil)
+      return
+    end
+    cb(true, "", pin_tracked(repo_path, tracked))
+  end)
 end
 
 ---True if rev resolves to an object in the local repo (commit preferred).
@@ -350,21 +421,14 @@ function M.has_object(repo_path, rev)
   return code == 0
 end
 
----Fetch a single object/rev into a shallow clone without unshallowing.
----Branch/tag names land under refs/rv/ref|tag and are made resolvable by name.
+---Finish ensure_object after primary fetch attempt (shared by sync/async).
 ---@param repo_path string
 ---@param rev string
----@return boolean, string, string|nil oid
-function M.ensure_object(repo_path, rev)
-  if not rev or rev == "" then
-    return true, "", nil
-  end
-  if M.has_object(repo_path, rev) then
-    local oid = rev_parse(repo_path, rev)
-    return true, "", oid
-  end
-
-  local ok, err, oid = M.fetch(repo_path, { "origin", rev })
+---@param ok boolean
+---@param err string
+---@param oid string|nil
+---@return boolean, string, string|nil
+local function finish_ensure_object(repo_path, rev, ok, err, oid)
   if ok then
     if M.has_object(repo_path, rev) or oid then
       return true, "", oid or rev_parse(repo_path, rev)
@@ -398,6 +462,85 @@ function M.ensure_object(repo_path, rev)
   return false, err ~= "" and err or ("failed to fetch " .. rev), nil
 end
 
+---Fetch a single object/rev into a shallow clone without unshallowing.
+---Branch/tag names land under refs/rv/ref|tag and are made resolvable by name.
+---@param repo_path string
+---@param rev string
+---@return boolean, string, string|nil oid
+function M.ensure_object(repo_path, rev)
+  if not rev or rev == "" then
+    return true, "", nil
+  end
+  if M.has_object(repo_path, rev) then
+    local oid = rev_parse(repo_path, rev)
+    return true, "", oid
+  end
+
+  local ok, err, oid = M.fetch(repo_path, { "origin", rev })
+  return finish_ensure_object(repo_path, rev, ok, err, oid)
+end
+
+---Async ensure_object. Callback: `cb(ok, err, oid)`.
+---@param repo_path string
+---@param rev string
+---@param cb fun(ok: boolean, err: string, oid: string|nil)
+function M.ensure_object_async(repo_path, rev, cb)
+  if not rev or rev == "" then
+    vim.schedule(function()
+      cb(true, "", nil)
+    end)
+    return
+  end
+  if M.has_object(repo_path, rev) then
+    local oid = rev_parse(repo_path, rev)
+    vim.schedule(function()
+      cb(true, "", oid)
+    end)
+    return
+  end
+
+  M.fetch_async(repo_path, { "origin", rev }, function(ok, err, oid)
+    if ok and (M.has_object(repo_path, rev) or oid) then
+      cb(true, "", oid or rev_parse(repo_path, rev))
+      return
+    end
+
+    if not is_full_oid(rev) and not looks_like_refspec(rev) and not rev:match("^refs/") then
+      local safe = safe_ref_name(rev)
+      local tag_spec = string.format("+refs/tags/%s:refs/rv/tag/%s", rev, safe)
+      M.fetch_async(repo_path, { "origin", tag_spec }, function(ok2, err2, oid2)
+        if ok2 then
+          pin_after_fetch(repo_path, rev, "refs/rv/tag/" .. safe)
+          if M.has_object(repo_path, rev) then
+            cb(true, "", oid2 or rev_parse(repo_path, rev))
+            return
+          end
+        end
+        if not ok then
+          cb(false, err ~= "" and err or err2, nil)
+          return
+        end
+        if oid or M.has_object(repo_path, "FETCH_HEAD") then
+          cb(true, "", oid or pin_after_fetch(repo_path, rev, nil))
+          return
+        end
+        cb(false, err ~= "" and err or ("failed to fetch " .. rev), nil)
+      end)
+      return
+    end
+
+    if not ok then
+      cb(false, err, nil)
+      return
+    end
+    if oid or M.has_object(repo_path, "FETCH_HEAD") then
+      cb(true, "", oid or pin_after_fetch(repo_path, rev, nil))
+      return
+    end
+    cb(false, err ~= "" and err or ("failed to fetch " .. rev), nil)
+  end)
+end
+
 ---Deepen shallow history by N commits (default: config shallow_depth). Not a full unshallow.
 ---@param repo_path string
 ---@param amount number|nil
@@ -417,6 +560,29 @@ function M.deepen(repo_path, amount)
     return false, stderr
   end
   return true, ""
+end
+
+---Async deepen. Callback: `cb(ok, err)`.
+---@param repo_path string
+---@param amount number|nil
+---@param cb fun(ok: boolean, err: string)
+function M.deepen_async(repo_path, amount, cb)
+  local n = amount or config.get().cache.shallow_depth
+  git_system_async({
+    "git",
+    "-C",
+    repo_path,
+    "fetch",
+    "--deepen",
+    tostring(n),
+    "origin",
+  }, {}, function(_, stderr, code)
+    if code ~= 0 then
+      cb(false, stderr)
+      return
+    end
+    cb(true, "")
+  end)
 end
 
 ---@param repo {host: string, owner: string, repo: string, force?: boolean, url?: string}
@@ -474,6 +640,62 @@ local function ensure_template_unlocked(repo)
   end
 
   return path, nil
+end
+
+---Async template ensure. Caller must hold template lock until cb.
+---@param repo {host: string, owner: string, repo: string, force?: boolean, url?: string}
+---@param cb fun(path: string, err: string|nil)
+local function ensure_template_unlocked_async(repo, cb)
+  local host, owner, name = repo.host, repo.owner, repo.repo
+  local path = paths.template_repo(host, owner, name)
+  local depth = config.get().cache.shallow_depth
+  local url = resolve_url(repo)
+
+  if not M.is_bare(path) then
+    if vim.fn.isdirectory(path) == 1 then
+      vim.fn.delete(path, "rf")
+    end
+    git_system_async({
+      "git",
+      "clone",
+      "--bare",
+      "--depth",
+      tostring(depth),
+      url,
+      path,
+    }, {}, function(_, stderr, code)
+      if code ~= 0 then
+        cb(path, stderr)
+        return
+      end
+      M.write_meta(host, owner, name, {
+        last_fetch = os.time(),
+        url = url,
+      })
+      cb(path, nil)
+    end)
+    return
+  end
+
+  if M.needs_fetch(host, owner, name, repo.force) then
+    set_origin_url(path, url)
+    M.fetch_async(path, nil, function(ok, err)
+      if not ok then
+        cb(path, err)
+        return
+      end
+      local meta = M.read_meta(host, owner, name)
+      meta.last_fetch = os.time()
+      meta.url = meta.url or url
+      M.write_meta(host, owner, name, meta)
+      cb(path, nil)
+    end)
+    return
+  end
+
+  vim.schedule(function()
+    cb(path, nil)
+  end)
 end
 
 ---Ensure shared template bare exists (under flock). Returns template path.
@@ -541,6 +763,65 @@ function M.cow_clone(src, dst, opts)
   return false, last_err
 end
 
+---Async COW clone. Callback: `cb(ok, err)`.
+---@param src string
+---@param dst string
+---@param opts {url?: string}|nil
+---@param cb fun(ok: boolean, err: string)
+function M.cow_clone_async(src, dst, opts, cb)
+  opts = opts or {}
+  if M.is_bare(dst) then
+    vim.schedule(function()
+      cb(true, "")
+    end)
+    return
+  end
+  if vim.fn.isdirectory(dst) == 1 or vim.fn.filereadable(dst) == 1 then
+    vim.fn.delete(dst, "rf")
+  end
+  util.ensure_dir(vim.fn.fnamemodify(dst, ":h"))
+
+  local attempts = {
+    { "cp", "-cR", src, dst },
+    { "cp", "-a", "--reflink=auto", src, dst },
+    { "git", "clone", "--bare", "--local", src, dst },
+    { "git", "clone", "--bare", src, dst },
+  }
+  local i = 1
+  local last_err = ""
+
+  local function try_next()
+    if i > #attempts then
+      cb(false, last_err)
+      return
+    end
+    local cmd = attempts[i]
+    i = i + 1
+    local use_git = cmd[1] == "git"
+    local function on_done(_, stderr, code)
+      if code == 0 and M.is_bare(dst) then
+        if use_git then
+          fixup_cow_origin(src, dst, opts.url)
+        end
+        cb(true, "")
+        return
+      end
+      last_err = (stderr and stderr ~= "") and stderr or ("exit " .. tostring(code))
+      if vim.fn.isdirectory(dst) == 1 or vim.fn.filereadable(dst) == 1 then
+        vim.fn.delete(dst, "rf")
+      end
+      try_next()
+    end
+    if use_git then
+      git_system_async(cmd, {}, on_done)
+    else
+      util.system_async(cmd, { on_exit = on_done })
+    end
+  end
+
+  try_next()
+end
+
 ---@param repo {host: string, owner: string, repo: string, force?: boolean, url?: string, session_id?: string}
 ---@return string
 local function resolve_session_id(repo)
@@ -589,6 +870,53 @@ function M.ensure(repo)
       end
     end
     return session_path, nil
+  end)
+end
+
+---Async ensure. Callback: `cb(path, err)`.
+---Network clone/fetch/COW use vim.system callbacks. Remaining sync spots: flock
+---under contention, and fast local fs/git checks (is_bare, pin refs, meta IO).
+---@param repo {host: string, owner: string, repo: string, force?: boolean, url?: string, session_id?: string}
+---@param cb fun(path: string|nil, err: string|nil)
+function M.ensure_async(repo, cb)
+  local host, owner, name = repo.host, repo.owner, repo.repo
+  local session_id = resolve_session_id(repo)
+  local session_path = paths.session_repo(session_id, host, owner, name)
+
+  if M.is_bare(session_path) and not repo.force then
+    vim.schedule(function()
+      cb(session_path, nil)
+    end)
+    return
+  end
+
+  local lock = paths.template_lock(host, owner, name)
+  with_lock_async(lock, function(release, lock_err)
+    if not release then
+      cb(nil, lock_err)
+      return
+    end
+
+    ensure_template_unlocked_async(repo, function(template_path, terr)
+      if terr then
+        release()
+        cb(nil, terr)
+        return
+      end
+      if not M.is_bare(session_path) then
+        M.cow_clone_async(template_path, session_path, { url = resolve_url(repo) }, function(ok, cerr)
+          release()
+          if not ok then
+            cb(nil, cerr)
+            return
+          end
+          cb(session_path, nil)
+        end)
+        return
+      end
+      release()
+      cb(session_path, nil)
+    end)
   end)
 end
 

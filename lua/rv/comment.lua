@@ -99,25 +99,39 @@ end
 ---@return integer|nil
 local function buffer_line_for_comment(bufnr, c)
   local ok, render = pcall(require, "rv.diff.render")
-  if ok and type(render.get_all_meta) == "function" then
-    local all = render.get_all_meta(bufnr)
-    if all and next(all) ~= nil then
-      local want_old = c.side == "old"
-      for lnum, meta in pairs(all) do
-        if meta.kind == "line" and meta.file == c.file then
-          if not c.target_id or not meta.target_id or meta.target_id == c.target_id then
-            local fl = want_old and meta.old_line or meta.new_line
-            if fl == c.start_line then
-              return lnum
-            end
-          end
+  if not ok or type(render) ~= "table" then
+    return c.start_line
+  end
+
+  local all = type(render.get_all_meta) == "function" and render.get_all_meta(bufnr) or nil
+  if not all or next(all) == nil then
+    -- Non-diff / no metadata: start_line is already a buffer line.
+    return c.start_line
+  end
+
+  -- Prefer O(1) reverse index when available.
+  if type(render.lookup_line) == "function" then
+    return render.lookup_line(bufnr, {
+      target_id = c.target_id,
+      file = c.file,
+      side = c.side == "old" and "old" or "new",
+      line = c.start_line,
+    })
+  end
+
+  -- Fallback: linear scan over meta (older render without lookup_line).
+  local want_old = c.side == "old"
+  for lnum, meta in pairs(all) do
+    if meta.kind == "line" and meta.file == c.file then
+      if not c.target_id or not meta.target_id or meta.target_id == c.target_id then
+        local fl = want_old and meta.old_line or meta.new_line
+        if fl == c.start_line then
+          return lnum
         end
       end
-      return nil
     end
   end
-  -- Non-diff / no metadata: start_line is already a buffer line.
-  return c.start_line
+  return nil
 end
 
 ---Refresh signs and optional virtual text on the review buffer.
